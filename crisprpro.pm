@@ -40,10 +40,10 @@ use strict;
 use Getopt::Std;
 
 sub matchpam {
-    my $p_sequ    = @_[0];
-    my $p_pampair = @_[1];
-    my $winmin    = @_[2];
-    my $winmax    = @_[3];
+    my $p_sequ    = $_[0];
+    my $p_pampair = $_[1];
+    my $winmin    = $_[2];
+    my $winmax    = $_[3];
 
     my $sequ = $$p_sequ;
     my @pairpam;
@@ -84,8 +84,8 @@ sub matchpam {
 }
 
 sub ref_overlap {
-    my $p_f = @_[0];
-    my $p_s = @_[1];
+    my $p_f = $_[0];
+    my $p_s = $_[1];
 
     for my $g (@$p_s) {
         next        if ( $g->[3] > $p_f->[4] || $g->[4] < $p_f->[3] );
@@ -125,13 +125,13 @@ sub getTemperature {
 }
 
 sub ccggfragcheck2 {
-    my $p_seq     = @_[0];
-    my $p_frag    = @_[1];
-    my $p_proh    = @_[2];
-    my $spacelen  = @_[3];
-    my $hangleft  = @_[4];
-    my $hangright = @_[5];
-    my $linkseq   = @_[6];
+    my $p_seq     = $_[0];
+    my $p_frag    = $_[1];
+    my $p_proh    = $_[2];
+    my $spacelen  = $_[3];
+    my $hangleft  = $_[4];
+    my $hangright = $_[5];
+    my $linkseq   = $_[6];
 
     my $s1_r = substr( $$p_seq, $p_frag->[1] + $hangleft, $spacelen );
     my $s2_r =
