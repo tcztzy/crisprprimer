@@ -107,8 +107,7 @@ push( @proh, $restrenzyme{$fenzyme} )
 push( @proh, $restrenzyme{$senzyme} )
   if ( defined($senzyme) && length($senzyme) > 0 );
 my @rproh;
-my $seq;
-for $seq (@proh) {
+for my $seq (@proh) {
     my $tmp = &reverseComplement($seq);
     push @rproh, $tmp;
 }
@@ -196,9 +195,11 @@ my %genes;
 if ( !defined($fragment) && defined($filegff) ) {
     my $format_gff = undef;
     open IN,
-      (   $filegff =~ /\.gz$/ ? "gunzip -c $filegff"
+      (
+          $filegff =~ /\.gz$/  ? "gunzip -c $filegff"
         : $filegff =~ /\.zip$/ ? "unzip -p $filegff"
-        :                        "$filegff" );
+        :                        "$filegff"
+      );
     while (<IN>) {
         if ( !defined($format_gff) ) {
             $format_gff = 2 if /^##gff-version 2/;
@@ -315,8 +316,8 @@ else {
 my $phtml;
 my $ptxt;
 if ( defined $indexhtml ) {
-    open $phtml, ">$indexhtml" or die "cannot create file $indexhtml\n";
-    open $ptxt,  ">$indextxt"  or die "cannot create file $indextxt\n";
+    open $phtml, ">", "$indexhtml" or die "cannot create file $indexhtml\n";
+    open $ptxt,  ">", "$indextxt"  or die "cannot create file $indextxt\n";
     print_sumheader($phtml);
 }
 
@@ -598,7 +599,7 @@ for my $gid ( sort keys(%genes) ) {
 
     {
         my $hindiv;
-        open $hindiv, ">$gid.html" or die "cannot open file $gid.html";
+        open $hindiv, ">", "$gid.html" or die "cannot open file $gid.html";
         print {$hindiv}
           "<p>Number of transcripts for gene <a href=$url2> $gid</a> : ",
           scalar(@tids), "</p>\n";
