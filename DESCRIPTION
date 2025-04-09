@@ -1,0 +1,4 @@
+Title: R packages required by crisprprimer
+Imports:
+    crisprDesign
+    crisprScore
