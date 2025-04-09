@@ -1,3 +1,11 @@
 .python-version
 .aider*
 __pycache__/
+.vscode/
+.RData
+
+*.psl
+*.html
+*.csv
+
+.env
