@@ -3,73 +3,49 @@ Authors: Xiangchao Gan <gan@njau.edu.cn> & Ziya Tang <tang@stu.njau.edu.cn>
 License: MIT
 """
 
+import json
+import os
 import re
-from dataclasses import dataclass
-from functools import reduce
+from functools import partial
 from itertools import product
-from operator import or_
 from pathlib import Path
-from typing import Sequence
-from enum import StrEnum
+from typing import Literal, Sequence
 
-import tqdm
+import fsspec.config
 import pandas as pd
-from Bio import SeqIO, SeqUtils
+import tqdm
+from Bio import SeqIO
 from Bio.SearchIO import QueryResult
-from Bio.Seq import Seq
+from Bio.Seq import reverse_complement
 from Bio.SeqRecord import SeqRecord
-from gffpandas.gffpandas import read_gff3
+from Bio.SeqUtils import gc_fraction
+from biov import BioDataFrame, Seq, read_gff3
 from pxblat import Client, Server
 
-seqs: dict[str, SeqRecord] = {}
+from .nuclease import Nuclease, Nucleases
+from .score import pair_score
 
+appname = __package__ or "crisprprimer"
 
-def distance_to_cds_start_score(cds: pd.DataFrame, start: int, end: int) -> float:
-    """Calculate the score of a CDS region."""
-    # Cover all CDS
-    if start <= cds["start"].min() and end >= cds["end"].max():
-        return 1.0
-    # part of design is outside
-    if (
-        start < cds["end"].max()
-        and end > cds["start"].min()
-        and not (start > cds["start"].min() and end < cds["end"].max())
-    ):
-        return 0.5
-    olen = cds["end"].max() - cds["start"].min()
-    cent = (start + end) / 2
-    dist = abs(cent - cds["start"].min()) if (cds["strand"] == "+").all() else abs(cent - cds["end"].max())
-    if olen <= 10:
-        return 1.0
-    if dist <= 10:
-        return 1.0
-    return max(0.5, min(1 - dist / olen, 1.0))
+if (crisprprimer_home := os.getenv("CRISPRPRIMER_HOME")) is not None:
+    cache_storage = crisprprimer_home
+elif (xdg_cache_home := os.getenv("XDG_CACHE_HOME")) is not None:
+    cache_storage = os.path.join(xdg_cache_home, appname)
+else:
+    from platformdirs import PlatformDirs
 
+    cache_storage = PlatformDirs(appname=appname).user_cache_dir
 
-def length_score(start: int, end: int, dist: int = 3) -> float:
-    """Calculate a score based on sequence length relative to target length.
-
-    Args:
-        start: Start position
-        end: End position
-        dist: Distance parameter (default=3)
-
-    Returns:
-        float: Score between 0.0 and 1.0
-    """
-    length = end - start
-    target_length = 60 + (dist * 2)  # 60 is the window size between two cutting sites
-    if length < 4:
-        return 0.0
-    deviation = abs(length - target_length)
-    return max(0.5, 1 - (deviation / 30))
+fsspec.config.conf["filecache"] = {"cache_storage": cache_storage}
+BASE_PATH = Path(__file__).parent
+RESTRICTION_ENZYMES = json.loads((BASE_PATH / "restriction_enzymes.json").read_text())
 
 
 def _parse_region(reg: str) -> tuple[str, int, int]:
     m = re.match(r"(\w+):(\d+)(?:-|\.\.)(\d+)", reg)
     if m:
         chrom, start, end = m.groups()
-        return chrom, int(start), int(end)
+        return chrom, int(start) - 1, int(end)
     else:
         raise ValueError(f"Invalid region: {reg}")
 
@@ -91,209 +67,86 @@ def blat(seqs: Sequence[Seq | str], two_bit: Path, host: str = "localhost", port
         return client.query(seqs)
 
 
-class Style(StrEnum):
-    """Style of the sequence.
-
-    Attributes
-    ----------
-    DOUBLE_STRANDED
-        Double-stranded sequence.
-    SINGLE_STRANDED
-        Single-stranded sequence.
-    """
-
-    DOUBLE_STRANDED = "DOUBLE_STRANDED"
-    SINGLE_STRANDED = "SINGLE_STRANDED"
-
-
-class System(StrEnum):
-    """System of the sequence.
-
-    Attributes
-    ----------
-    CAS9
-        Cas9 system.
-    CAS12A
-        Cas12a system.
-    """
-
-    CAS9 = "CAS9"
-    CAS12A = "CAS12A"
-
-
-@dataclass
-class Preset:
-    dists: tuple[int, int]
-    pam: Seq
-    spacer_length: int
-
-
-PRESETS = {
-    System.CAS9: Preset(dists=(3, 3), pam=Seq("NGG"), spacer_length=20),
-    System.CAS12A: Preset(dists=(18, 23), pam=Seq("TTTV"), spacer_length=21),
-}
-
-
-def match_pam(
-    seq: str,
-    min_size: int,
-    max_size: int,
-    system: System = System.CAS9,
-    style: Style = Style.DOUBLE_STRANDED,
-) -> pd.DataFrame:
-    """Match PAM on sequence, will return editing window range (0-indexed like python,
-    exclude leading and trailing PAM sequence)
-
-    Parameters
-    ----------
-    seq : str
-        Sequence
-    min_size : int
-        Min size
-    max_size : int
-        Max size
-    pam : str, optional, default "NGG"
-        PAM sequence
-    dists : (int, int)
-    spacer_length : int
-    system : System.CAS9 | System.CAS12A
-    style : Style.DOUBLE_STRANDED | Style.SINGLE_STRANDED
-
-    Returns
-    -------
-    pd.DataFrame
-        two column ["start", "end"], the index is relevant to the input seq start,
-        starts with spacer1 and ends with spacer2.
-    """
-    seq = seq.upper()
-    pam = PRESETS[system].pam
-    dists = PRESETS[system].dists
-    spacer_length = PRESETS[system].spacer_length
-    starts: list[int] = [start + len(pam) for start in SeqUtils.nt_search(seq, pam.reverse_complement())[1:]]
-    ends: list[int] = SeqUtils.nt_search(seq, pam)[1:]
-    match (system, style):
-        case (System.CAS9, Style.DOUBLE_STRANDED):
-            matches = pd.DataFrame(
-                (
-                    (start, end)
-                    for start, end in product(starts, ends)
-                    if min_size <= end - start - 2 * dists[1] <= max_size
-                ),
-                columns=["start", "end"],
-            )
-        case (System.CAS9, Style.SINGLE_STRANDED):
-            matches = pd.DataFrame(
-                ((start, end) for start, end in product(ends, ends) if min_size <= end - start <= max_size),
-                columns=["start", "end"],
-            )
-            matches["start"] -= spacer_length
-        case (System.CAS12A, Style.DOUBLE_STRANDED):
-            matches = pd.DataFrame(
-                (
-                    (start, end)
-                    for start, end in product(starts, ends)
-                    if min_size <= end - start - 2 * dists[1] <= max_size
-                    if seq[start + dists[0] : start + dists[1]] == seq[end - dists[1] : end - dists[0]]
-                ),
-                columns=["start", "end"],
-            )
-        case (System.CAS12A, Style.SINGLE_STRANDED):
-            matches = pd.DataFrame(
-                (
-                    (start, end)
-                    for start, end in product(starts, starts)
-                    if min_size <= end - start - (dists[1] - dists[0]) <= max_size
-                    if seq[start + dists[0] : start + dists[1]] == seq[end + dists[0] : end + dists[1]]
-                ),
-                columns=["start", "end"],
-            )
-            matches["end"] += spacer_length
-    return matches
-
-
 def get_pairs(
-    pairs: pd.DataFrame,
-    target_sequence: SeqRecord,
-    spacer_length: int,
-    system: System = System.CAS9,
-    style: Style = Style.DOUBLE_STRANDED,
-) -> pd.DataFrame:
-    pairs["spacer1_start"] = pairs["start"]
-    pairs["spacer1_end"] = pairs["spacer1_start"] + spacer_length
-    pairs["spacer1"] = pairs.apply(
-        lambda row: str(target_sequence[row["spacer1_start"] : row["spacer1_end"]].seq).upper(),
-        axis=1,
-    )
-    if system == System.CAS9 and style == Style.DOUBLE_STRANDED:
-        pairs["spacer1"] = pairs["spacer1"].apply(lambda s: str(Seq(s).reverse_complement()))
-    pairs["spacer2_end"] = pairs["end"]
-    pairs["spacer2_start"] = pairs["spacer2_end"] - spacer_length
-    pairs["spacer2"] = pairs.apply(
-        lambda row: str(target_sequence[row["spacer2_start"] : row["spacer2_end"]].seq).upper(),
-        axis=1,
-    )
-    if system == System.CAS12A and style == Style.DOUBLE_STRANDED:
-        pairs["spacer2"] = pairs["spacer2"].apply(lambda s: str(Seq(s).reverse_complement()))
-    pairs["seq_id"] = target_sequence.id
+    spacers: BioDataFrame,
+    window_size: tuple[int, int],
+    nuclease: Nuclease,
+) -> BioDataFrame:
+    df_plus = spacers[spacers["strand"] == "+"]
+    df_minus = spacers[spacers["strand"] == "-"]
+    records = []
+    for (_, plus), (_, minus) in product(df_plus.iterrows(), df_minus.iterrows()):
+        if nuclease.pam_side == "3prime":
+            start = minus["start"]
+            end = plus["end"]
+            margin = abs(min(nuclease.cut_sites))
+            spacer1 = minus
+            spacer2 = plus
+        else:
+            start = plus["start"]
+            end = minus["end"]
+            margin = max(nuclease.cut_sites)
+            spacer1 = plus
+            spacer2 = minus
+        if window_size[0] < (ws := end - start - 2 * margin) < window_size[1]:
+            records.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "spacer1": spacer1["ID"],
+                    "spacer2": spacer2["ID"],
+                    "window_size": ws,
+                }
+            )
+    pairs = BioDataFrame(records)
+    pairs["seqid"] = spacers["seqid"].iloc[0]
     return pairs
 
 
 def get_extra_bases(
-    system: System = System.CAS9,
-    style: Style = Style.DOUBLE_STRANDED,
+    nuclease: Nuclease,
 ):
     """Get the extra bases for the system and style. We need extra bases plus the window
     size outside the target shared CDS region."""
-    preset = PRESETS[system]
-    match (system, style):
-        case (System.CAS9, Style.DOUBLE_STRANDED):
-            return 2 * (preset.dists[1] + len(preset.pam)) + 3
-        case (System.CAS9, Style.SINGLE_STRANDED):
-            return preset.spacer_length + len(PRESETS[system].pam) + 3
-        case (System.CAS12A, Style.DOUBLE_STRANDED):
-            return 2 * (preset.dists[1] + len(preset.pam)) + 3
-        case (System.CAS12A, Style.SINGLE_STRANDED):
-            return (
-                len(preset.pam)
-                + preset.dists[1]
-                + (
-                    preset.dists[1] - preset.spacer_length
-                    if preset.spacer_length < preset.dists[1]
-                    else preset.spacer_length - preset.dists[0]
-                )
-                + 3
-            )
+    if nuclease.pam_side == "3prime":
+        return 2 * (abs(min(nuclease.cut_sites)) + len(nuclease.pam)) + 3
+    else:
+        return 2 * max(nuclease.cut_sites) + 3
 
 
 def crisprprimer(
-    ref: Path,
-    gff: Path,
+    ref: Literal[
+        "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/IRGSP-1.0_genome.fasta.gz",
+        "https://rice.uga.edu/osa1r7_download/osa1_r7.asm.fa.gz",
+        "https://rice.uga.edu/osa1r7_download/osa1_r7.asm.chrs.fa.gz",
+    ] = "https://rice.uga.edu/osa1r7_download/osa1_r7.asm.chrs.fa.gz",
+    gff: Literal[
+        "https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz",
+        "tar://IRGSP-1.0_representative/transcripts.gff::"
+        "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/"
+        "IRGSP-1.0_representative_2025-03-19.tar.gz",
+    ] = "https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz",
+    repeat_masked: str = "https://rice.uga.edu/osa1r7_download/osa1_r7.asm.repeat_masked.gff3.gz",
     regions: list[str] | None = None,
     window_size: tuple[int, int] = (37, 70),
-    system: System = System.CAS9,
-    style: Style = Style.DOUBLE_STRANDED,
-    prohibited_sequences: Sequence[Seq] = (
-        Seq("GAAGAC"),  # BbsI
-        Seq("GAAGAC").reverse_complement(),
-        Seq("GAGACC"),  # BsaI
-        Seq("GAGACC").reverse_complement(),
-        Seq("TTTT"),
+    system: Nucleases = Nucleases.SpCas9,
+    restriction_enzymes: Sequence[str] = (
+        "BbsI",
+        "BsaI",
     ),
-    link_sequence: tuple[str, str, str, str] = ("GGCG", "GTTT", "TGTG", "GTTT"),
-    output_dir: Path | None = None,
-    verbose: bool = False,
-) -> pd.DataFrame:
+    blocks_dir: Path | None = None,
+) -> BioDataFrame | Path:
     """Design CRISPR primers.
 
     Parameters
     ----------
-    ref : Path
+    ref : str
         The reference genome file.
-    gff : Path
+    gff : str
         The GFF file.
     regions : list[str] | None, optional
         The region to search for CRISPR primers, Locus_id (in GFF's attributes) is also accepted. If None provided, all gene in GFF will process.
-        Format: "chr02:21250083..21251343" or "Os02g0559800".
+        Format: "chr02:21250083..21251343" or "Os02g0559800" or "LOC_Os02g35329".
     window_size : tuple[int, int], optional
         The window size to search for CRISPR primers.
         Default: (37, 70).
@@ -303,8 +156,6 @@ def crisprprimer(
         The style of the sequence. Default: Style.DOUBLE_STRANDED.
     prohibited_sequences : Sequence[Seq], optional
         The prohibited sequences. Default: BbsI, BsaI, and TTTT.
-    link_sequence : tuple[str, str, str, str], optional
-        The link sequence. link_sequence[0] + spacer1 + link_sequence[1], link_sequence[2] + spacer2 + link_sequence[3]
     verbose : bool, optional
         Whether to verbose output. Default: False.
 
@@ -320,14 +171,6 @@ def crisprprimer(
     GGNNNN NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN NNNNCC
     ```
 
-    Single-stranded
-    ```
-    5'                                                          ┌────> spacer1 ─────┐ 3'
-    NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN NNNNGG
-                                                                    cutting point┘└┬┘└┬┘
-                                                                               dist┘ PAM
-    ```
-
     Cas12a Double-stranded
     ```
     5'  ┌───── 18 bp ────┐                                   ┌─────── 23 bp ───────┐  3'
@@ -337,52 +180,31 @@ def crisprprimer(
     3'  ┌─────── 23 bp ───────┐                               ┌────── spacer2 ─────┐
     AAABNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNVTTT
     ```
-
-    Cas12a Single-stranded
-    ```
-    5'  ┌───── 18 bp ────┐                                     ┌────── spacer2 ─────┐ 3'
-    TTTVNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNTTTVNNNNNNNNNNNNNNNNNN NNNNNN
-        └── spacer1 (21 bp) ─┘  └──────────────────── window ───────────────────┘
-        ┌─────── 23 bp ───────┐                                ┌─────── 23 bp ───────┐
-    AAABNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNNNNNNNNNNAAABNNNNNNNNNNNNNNNNNNNNNNN N
     """
-    global seqs
-    seqs = SeqIO.to_dict(SeqIO.parse(ref, "fasta"))
+    with fsspec.open("filecache::" + ref, "rt", compression="infer") as f:
+        seqs: dict[str, SeqRecord] = SeqIO.to_dict(SeqIO.parse(f, "fasta"))
 
     annotation = read_gff3(gff)
     # build a map from transcript id to locus id
+    osa1_r7_gff = "https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz"
+    parent = "Parent" if gff == osa1_r7_gff else "Locus_id"
     transcript_to_locus = (
-        annotation.filter_feature_of_type(["mRNA"])
-        .attributes_to_columns()[["ID", "Locus_id"]]
-        .set_index("ID")
-        .to_dict()["Locus_id"]
+        annotation.query("seqid in @seqs and type == 'mRNA'")[["ID", parent]].set_index("ID")[parent].to_dict()
     )
-    reasons_path = Path.cwd() / "reasons.txt"
-    if reasons_path.exists():
-        reasons_path.unlink()
+    rm = read_gff3(repeat_masked)
     if regions is None:
-        targets = annotation.filter_feature_of_type(["CDS"]).attributes_to_columns()
+        targets = annotation.query("type == 'CDS'")
         targets["Locus_id"] = targets["Parent"].map(transcript_to_locus)
     else:
         targets = []
         for region in regions:
             try:
-                seq_id, start, end = _parse_region(region)
-                target = (
-                    annotation.filter_feature_of_type(["CDS"])
-                    .attributes_to_columns()
-                    .query("seq_id == @seq_id and start >= @start and end <= @end")
-                )
+                seqid, start, end = _parse_region(region)
+                target = annotation.query("type == 'CDS' and seqid == @seqid and start >= @start and end <= @end")
                 target["Locus_id"] = target["Parent"].map(transcript_to_locus)
             except ValueError:
-                transcript_ids = (
-                    annotation.get_feature_by_attribute("Locus_id", [region]).attributes_to_columns()["ID"].unique()
-                )
-                cds = (
-                    annotation.filter_feature_of_type(["CDS"])
-                    .get_feature_by_attribute("Parent", transcript_ids)
-                    .attributes_to_columns()
-                )
+                transcript_ids = annotation.query(f"{parent} == @region")["ID"].unique()  # noqa: F841
+                cds = annotation.query("type == 'CDS' and Parent in @transcript_ids").copy()
                 cds["Locus_id"] = region
                 if len(cds) == 0:
                     continue
@@ -391,106 +213,65 @@ def crisprprimer(
     result = []
     total = len(targets["Locus_id"].unique())
     for locus_id, cds in tqdm.tqdm(targets.groupby("Locus_id"), total=total):
-        seq_id = cds["seq_id"].unique()[0]
-        extra_bases = get_extra_bases(system, style)
+        seqid = cds["seqid"].unique()[0]
+        repeat = rm[rm["seqid"] == seqid]
+        extra_bases = get_extra_bases(system.model)
         size = window_size[1] + extra_bases
-        start = max(1, cds["start"].min() - size)
-        end = min(cds["end"].max() + size, len(seqs[seq_id]))
-        for strand in "+-" if style == Style.SINGLE_STRANDED else "+":
-            if (
-                output_dir is not None
-                and (csv_file := output_dir / f"{locus_id}_{system.name}_{style.name}_{strand}strand.csv").exists()
-            ):
-                continue
-            target_seq = seqs[seq_id][start - 1 : end]
-            if strand == "-":
-                target_seq = target_seq.reverse_complement()
-            windows = match_pam(str(target_seq.seq), window_size[0], window_size[1], system, style)
-            if len(windows) == 0:
-                print(f"{locus_id},NO_PAM_PAIRS_FOUND")
-                continue
-            pairs = get_pairs(
-                windows,
-                target_seq,
-                PRESETS[system].spacer_length,
-            )
-            if strand == "+":
-                pairs[["start", "end"]] += start
-            else:
-                pairs[["start", "end"]] = end - pairs[["end", "start"]]
-            pairs["start"] += 1
-            pairs["strand"] = strand
-            pairs["locus_id"] = locus_id
-            pairs["system"] = system.name
-            pairs["style"] = style.name
-            pairs = pairs[["system", "style", "locus_id", "seq_id", "start", "end", "strand", "spacer1", "spacer2"]]
-            overlap_with_all_cds = pairs.apply(
-                lambda row: ((cds["start"] <= row["end"]) & (cds["end"] >= row["start"])).all(),
-                axis=1,
-            )
-            if verbose:
-                pairs["overlap_with_all_cds"] = overlap_with_all_cds
-            else:
-                pairs = pairs[overlap_with_all_cds]
-            if len(pairs) == 0:
-                print(f"{locus_id},NOT_OVERLAP_WITH_ANY_CDS")
-                continue
-            # with linker
-            spacer1 = link_sequence[0] + pairs["spacer1"].str.upper() + link_sequence[1]
-            spacer2 = link_sequence[2] + pairs["spacer1"].str.upper() + link_sequence[3]
-            s1_gc = spacer1.apply(SeqUtils.gc_fraction)
-            s2_gc = spacer2.apply(SeqUtils.gc_fraction)
-            s1_prohibited = reduce(
-                or_,
-                (spacer1.str.contains(str(prohibited_sequence)) for prohibited_sequence in prohibited_sequences),
-            )
-            s2_prohibited = reduce(
-                or_,
-                (spacer2.str.contains(str(prohibited_sequence)) for prohibited_sequence in prohibited_sequences),
-            )
-            if verbose:
-                pairs["s1_gc"] = s1_gc
-                pairs["s2_gc"] = s2_gc
-                pairs["s1_prohibited"] = s1_prohibited
-                pairs["s2_prohibited"] = s2_prohibited
-            else:
-                pairs = pairs[
-                    (s1_gc >= 0.5) & (s1_gc <= 0.8) & (s2_gc >= 0.5) & (s2_gc <= 0.8) & ~s1_prohibited & ~s2_prohibited
-                ]
-            if len(pairs) == 0:
-                reason = (
-                    "GC_FRACTION_NOT_IN_RANGE"
-                    if not ((s1_gc >= 0.5) & (s1_gc <= 0.8) & (s2_gc >= 0.5) & (s2_gc <= 0.8)).any()
-                    else "CONTAINS_PROHIBITED_SEQUENCE"
-                )
-                print(f"{locus_id},{reason}")
-                continue
-            pairs["score"] = pairs.apply(
-                lambda row: distance_to_cds_start_score(
-                    cds,
-                    row["start"],
-                    row["end"],
-                )
-                * length_score(row["start"], row["end"], PRESETS[system].dists[1]),
-                axis=1,
-            )
-            if output_dir is not None:
-                pairs.sort_values("score", ascending=False).to_csv(csv_file, index=False)
-            result.append(pairs)
-    return (
-        pd.concat(result)
-        if len(result) > 0
-        else pd.DataFrame(
-            columns=[
-                "system",
-                "style",
-                "seq_id",
-                "start",
-                "end",
-                "strand",
-                "spacer1",
-                "spacer2",
-                "score",
-            ]
+        start = max(0, cds["start"].min() - size)
+        end = min(cds["end"].max() + size, len(seqs[seqid]))
+        target_seq = seqs[seqid][start:end].upper()
+        spacers = system.model.find_spacers_on(target_seq.seq)
+        if spacers.empty:
+            continue
+        spacers["seqid"] = seqid
+        spacers["locus_id"] = locus_id
+        spacers[["start", "end"]] += start
+        spacers["ID"] = (
+            seqid
+            + ":"
+            + (spacers["start"] + 1).astype(str)
+            + ".."
+            + spacers["end"].astype(str)
+            + " ("
+            + spacers["strand"]
+            + "strand)"
         )
-    )
+        spacer = spacers["spacer"]
+        spacers["gc_fraction"] = spacer.apply(gc_fraction)
+        spacers = spacers[spacers["gc_fraction"] >= 0.2]
+        if spacers.empty:
+            continue
+        spacers = spacers[spacers["gc_fraction"] <= 0.8]
+        if spacers.empty:
+            continue
+        spacers = spacers.loc[~spacer.str.contains("TTTT")]
+        if spacers.empty:
+            continue
+        for e in restriction_enzymes:
+            spacers[e] = spacer.str.contains(RESTRICTION_ENZYMES[e]) | spacer.str.contains(
+                reverse_complement(RESTRICTION_ENZYMES[e])
+            )
+        spacers["in_repeat"] = spacers.apply(lambda row: ((row["start"] >= repeat["start"]) & (row["end"] <= repeat["end"])).any(), axis=1)
+        spacers["nuclease"] = system.name
+        if blocks_dir is not None:
+            spacers.to_parquet(blocks_dir / f"{locus_id}_spacers.parquet", index=False)
+        result.append(spacers)
+        pairs = get_pairs(spacers, window_size, system.model)
+        if pairs.empty:
+            continue
+        pairs["nuclease"] = system.name
+        pairs["overlap_with_all_CDS"] = pairs.apply(
+            lambda row: ((cds["start"] <= row["end"]) & (cds["end"] >= row["start"])).all(),
+            axis=1,
+        )
+        pairs["score"] = pairs.apply(
+            partial(pair_score, cds=cds, dist=abs(system.model.cut_sites[1])),
+            axis=1,
+        )
+        if blocks_dir is not None:
+            pairs.to_parquet(blocks_dir / f"{locus_id}_pairs.parquet", index=False)
+        result.append(pairs)
+    if blocks_dir is None:
+        return BioDataFrame(pd.concat(result))
+    else:
+        return blocks_dir

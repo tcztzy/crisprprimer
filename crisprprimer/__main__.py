@@ -1,8 +1,10 @@
-from typing import Annotated
 from pathlib import Path
+from typing import Annotated
+
 import typer
 
-from . import System, Style, crisprprimer
+from . import crisprprimer
+from .nuclease import Nucleases
 
 app = typer.Typer()
 
@@ -11,33 +13,30 @@ app = typer.Typer()
 # ANSWER: need use crisprprimer function in other places.
 @app.command()
 def main(
-    ref: Annotated[Path, typer.Option("-f", exists=True, help="The reference genome file.")],
-    gff: Annotated[Path, typer.Option("-g", exists=True, help="The GFF file.")],
+    output: Path,
     regions: Annotated[
         list[str] | None,
         typer.Option(
             "-r",
-            help="The region to search for CRISPR primers, Locus_id (in GFF's attributes) is also accepted. Format: 'chr02:21250083..21251343' or 'Os02g0559800'.",
+            help="The region to search for CRISPR primers, Locus_id (in GFF's attributes) is also accepted. Format: 'chr02:21250083..21251343' or 'Os02g0559800' or 'LOC_Os02g35329'.",
         ),
     ] = None,
     system: Annotated[
-        System,
+        Nucleases,
         typer.Option(
             help="The system of the sequence.",
             show_choices=True,
         ),
-    ] = System.CAS9,
-    style: Annotated[
-        Style,
-        typer.Option(
-            help="The style of the sequence.",
-            show_choices=True,
-        ),
-    ] = Style.DOUBLE_STRANDED,
-    output_dir: Annotated[Path, typer.Option("-o", help="The output file.")] = Path.cwd() / "IRGSP-1.0_ko",
+    ] = Nucleases.SpCas9.value,
 ):
-    output_dir.mkdir(parents=True, exist_ok=True)
-    crisprprimer(ref=ref, regions=regions or None, gff=gff, system=system, style=style, output_dir=output_dir)
+    match output.suffix:
+        case "":
+            output.mkdir(parents=True, exist_ok=True)
+            crisprprimer(regions=regions or None, system=system, blocks_dir=output)
+        case ".gff" | ".gff3":
+            crisprprimer(regions=regions or None, system=system).to_gff3(output)
+        case _:
+            raise ValueError(f"Suffix {output.suffix} is not supported!")
 
 
 app()

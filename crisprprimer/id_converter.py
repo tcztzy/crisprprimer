@@ -1,13 +1,16 @@
-from pathlib import Path
-import gzip
 import re
 
-# https://rapdb.dna.affrc.go.jp/download/archive/RAP-MSU_2025-03-19.txt.gz
+import fsspec
 
 RAP2MSU: dict[str, list[str] | None] = {}
 MSU2RAP: dict[str, str | None] = {}
 
-with gzip.open(Path(__file__).parent / "RAP-MSU_2025-03-19.txt.gz", "rt") as f:
+map_file = "https://rapdb.dna.affrc.go.jp/download/archive/RAP-MSU_2025-03-19.txt.gz"
+with fsspec.open(
+    f"filecache::{map_file}",
+    mode="rt",
+    compression="gzip",
+) as f:
     for line in f:
         rap_id, msu_ids = line.strip().split("\t")
         if rap_id == "None":
