@@ -33,8 +33,6 @@ def main(
         case "":
             output.mkdir(parents=True, exist_ok=True)
             crisprprimer(regions=regions or None, system=system, blocks_dir=output)
-        case ".gff" | ".gff3":
-            crisprprimer(regions=regions or None, system=system).to_gff3(output)
         case _:
             raise ValueError(f"Suffix {output.suffix} is not supported!")
 

@@ -8,8 +8,10 @@ from pydantic import BaseModel, field_validator
 
 
 class Nuclease(BaseModel, frozen=True):
-    cut_sites: tuple[int, int]
+    """Nuclease model."""
     pam: Seq
+    cut_sites: tuple[int, int]
+    """PAM sequence"""
     spacer_range: tuple[int, int]
 
     @field_validator("cut_sites", mode="before")
@@ -80,9 +82,12 @@ class Nuclease(BaseModel, frozen=True):
         return df
 
 
+SpCas9 = Nuclease(cut_sites=-3, pam="NGG", spacer_range=(-20, 0))
+AsCas12 = Nuclease(cut_sites=(22, 27), pam="TTTV", spacer_range=(4, 27))
+
 class Nucleases(Enum):
-    SpCas9 = Nuclease(cut_sites=-3, pam="NGG", spacer_range=(-20, 0))
-    AsCas12a = Nuclease(cut_sites=(22, 27), pam="TTTV", spacer_range=(4, 27))
+    SpCas9 = SpCas9
+    AsCas12a = AsCas12
 
     @property
     def value(self):

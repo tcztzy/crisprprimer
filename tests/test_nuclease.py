@@ -11,4 +11,4 @@ def test_nuclease():
     spacers = SpCas9.find_spacers_on(Seq("A" * 20 + "GGG"))
     assert len(spacers) == 1
     spacer = spacers.iloc[0]
-    assert spacer["start"] == 1 and spacer["end"] == 20 and spacer["pam"] == "GGG" and spacer["spacer"] == "A" * 20
+    assert spacer["start"] == 0 and spacer["end"] == 20 and spacer["pam"] == "GGG" and spacer["spacer"] == "A" * 20

@@ -15,12 +15,10 @@ import fsspec.config
 import pandas as pd
 import tqdm
 from Bio import SeqIO
-from Bio.SearchIO import QueryResult
 from Bio.Seq import reverse_complement
 from Bio.SeqRecord import SeqRecord
 from Bio.SeqUtils import gc_fraction
-from biov import BioDataFrame, Seq, read_gff3
-from pxblat import Client, Server
+from biov import BioDataFrame, read_gff3
 
 from .nuclease import Nuclease, Nucleases
 from .score import pair_score
@@ -48,23 +46,6 @@ def _parse_region(reg: str) -> tuple[str, int, int]:
         return chrom, int(start) - 1, int(end)
     else:
         raise ValueError(f"Invalid region: {reg}")
-
-
-def blat(seqs: Sequence[Seq | str], two_bit: Path, host: str = "localhost", port: int = 65000) -> list[QueryResult]:
-    """Align sequences to a reference genome."""
-
-    client = Client(
-        host,
-        port,
-        seq_dir=two_bit.parent,
-        min_score=10,
-    )
-
-    server = Server(host, port, two_bit)
-
-    with server:
-        server.wait_ready()
-        return client.query(seqs)
 
 
 def get_pairs(
@@ -210,8 +191,9 @@ def crisprprimer(
                     continue
                 targets.append(cds)
         targets = pd.concat(targets)
-    result = []
     total = len(targets["Locus_id"].unique())
+    spacer_dfs = []
+    pair_dfs = []
     for locus_id, cds in tqdm.tqdm(targets.groupby("Locus_id"), total=total):
         seqid = cds["seqid"].unique()[0]
         repeat = rm[rm["seqid"] == seqid]
@@ -254,8 +236,8 @@ def crisprprimer(
         spacers["in_repeat"] = spacers.apply(lambda row: ((row["start"] >= repeat["start"]) & (row["end"] <= repeat["end"])).any(), axis=1)
         spacers["nuclease"] = system.name
         if blocks_dir is not None:
-            spacers.to_parquet(blocks_dir / f"{locus_id}_spacers.parquet", index=False)
-        result.append(spacers)
+            spacers.to_parquet(blocks_dir / "spacers" /f"{locus_id}.parquet", index=False)
+        spacer_dfs.append(spacers)
         pairs = get_pairs(spacers, window_size, system.model)
         if pairs.empty:
             continue
@@ -269,9 +251,9 @@ def crisprprimer(
             axis=1,
         )
         if blocks_dir is not None:
-            pairs.to_parquet(blocks_dir / f"{locus_id}_pairs.parquet", index=False)
-        result.append(pairs)
+            pairs.to_parquet(blocks_dir / "pairs" / f"{locus_id}.parquet", index=False)
+        pair_dfs.append(pairs)
     if blocks_dir is None:
-        return BioDataFrame(pd.concat(result))
+        return BioDataFrame(pd.concat(spacer_dfs)), BioDataFrame(pd.concat(pair_dfs))
     else:
-        return blocks_dir
+        return blocks_dir / "spacers", blocks_dir / "pairs"

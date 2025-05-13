@@ -7,5 +7,7 @@ __pycache__/
 *.psl
 *.html
 *.csv
+*.parquet
+*.fa
 
 .env
