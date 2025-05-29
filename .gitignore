@@ -11,3 +11,5 @@ __pycache__/
 *.fa
 
 .env
+.ipynb_checkpoints/
+.jupyter_ystore.db
