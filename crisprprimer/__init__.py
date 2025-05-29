@@ -4,6 +4,7 @@ License: MIT
 """
 
 import json
+import logging
 import os
 import re
 from functools import partial
@@ -20,10 +21,13 @@ from Bio.SeqRecord import SeqRecord
 from Bio.SeqUtils import gc_fraction
 from biov import BioDataFrame, read_gff3
 
+from .id_converter import guess_id_system
 from .nuclease import Nuclease, Nucleases
 from .score import pair_score
 
 appname = __package__ or "crisprprimer"
+
+logger = logging.getLogger("crisprprimer")
 
 if (crisprprimer_home := os.getenv("CRISPRPRIMER_HOME")) is not None:
     cache_storage = crisprprimer_home
@@ -34,18 +38,19 @@ else:
 
     cache_storage = PlatformDirs(appname=appname).user_cache_dir
 
-fsspec.config.conf["filecache"] = {"cache_storage": cache_storage}
+fsspec.config.conf["filecache"] = {
+    "cache_storage": cache_storage,
+    "expire_time": float("inf"),
+}
 BASE_PATH = Path(__file__).parent
 RESTRICTION_ENZYMES = json.loads((BASE_PATH / "restriction_enzymes.json").read_text())
 
 
-def _parse_region(reg: str) -> tuple[str, int, int]:
+def _parse_region(reg: str) -> tuple[str, int, int] | None:
     m = re.match(r"(\w+):(\d+)(?:-|\.\.)(\d+)", reg)
     if m:
         chrom, start, end = m.groups()
         return chrom, int(start) - 1, int(end)
-    else:
-        raise ValueError(f"Invalid region: {reg}")
 
 
 def get_pairs(
@@ -107,10 +112,10 @@ def crisprprimer(
         "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/"
         "IRGSP-1.0_representative_2025-03-19.tar.gz",
     ] = "https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz",
-    repeat_masked: str = "https://rice.uga.edu/osa1r7_download/osa1_r7.asm.repeat_masked.gff3.gz",
     regions: list[str] | None = None,
     window_size: tuple[int, int] = (37, 70),
     system: Nucleases = Nucleases.SpCas9,
+    flanking: Sequence[tuple[str, str]] = (("GGCG", "GTTT"), ("TGTG", "GTTT")),
     restriction_enzymes: Sequence[str] = (
         "BbsI",
         "BsaI",
@@ -133,6 +138,8 @@ def crisprprimer(
         Default: (37, 70).
     system : System, optional
         The system of the sequence. Default: System.CAS9.
+    flanking : Sequence[tuple[str, str]], optional
+        The flanking sequences, each tuple is a pair of flanking sequences. Default: (("GGCG", "GTTT"), ("TGTG", "GTTT")). It makes pairs of spacer different among strands.
     style : Style, optional
         The style of the sequence. Default: Style.DOUBLE_STRANDED.
     prohibited_sequences : Sequence[Seq], optional
@@ -165,38 +172,34 @@ def crisprprimer(
     with fsspec.open("filecache::" + ref, "rt", compression="infer") as f:
         seqs: dict[str, SeqRecord] = SeqIO.to_dict(SeqIO.parse(f, "fasta"))
 
-    annotation = read_gff3(gff)
     # build a map from transcript id to locus id
-    osa1_r7_gff = "https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz"
-    parent = "Parent" if gff == osa1_r7_gff else "Locus_id"
-    transcript_to_locus = (
-        annotation.query("seqid in @seqs and type == 'mRNA'")[["ID", parent]].set_index("ID")[parent].to_dict()
+    annotation = read_gff3("https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz")
+    irgsp_anno = read_gff3(
+        "tar://IRGSP-1.0_representative/transcripts.gff::"
+        "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/"
+        "IRGSP-1.0_representative_2025-03-19.tar.gz"
     )
-    rm = read_gff3(repeat_masked)
     if regions is None:
-        targets = annotation.query("type == 'CDS'")
-        targets["Locus_id"] = targets["Parent"].map(transcript_to_locus)
-    else:
-        targets = []
-        for region in regions:
-            try:
-                seqid, start, end = _parse_region(region)
-                target = annotation.query("type == 'CDS' and seqid == @seqid and start >= @start and end <= @end")
-                target["Locus_id"] = target["Parent"].map(transcript_to_locus)
-            except ValueError:
-                transcript_ids = annotation.query(f"{parent} == @region")["ID"].unique()  # noqa: F841
-                cds = annotation.query("type == 'CDS' and Parent in @transcript_ids").copy()
-                cds["Locus_id"] = region
-                if len(cds) == 0:
-                    continue
-                targets.append(cds)
-        targets = pd.concat(targets)
-    total = len(targets["Locus_id"].unique())
+        regions = annotation.query("type == 'gene' and seqid in @seqs")["ID"].to_list()
     spacer_dfs = []
     pair_dfs = []
-    for locus_id, cds in tqdm.tqdm(targets.groupby("Locus_id"), total=total):
-        seqid = cds["seqid"].unique()[0]
-        repeat = rm[rm["seqid"] == seqid]
+    for region in tqdm.tqdm(regions):
+        parsed = _parse_region(region)
+        if parsed is not None:
+            seqid, start, end = parsed
+            cds = annotation.query("type == 'CDS' and seqid == @seqid and start >= @start and end <= @end")
+        else:
+            id_system = guess_id_system(region)
+            if id_system is None:
+                raise ValueError(f"Your input id {region} is not RAP id or MSU id.")
+            if id_system == "MSU":
+                cds = annotation.query("type == 'CDS' and ID.str.startswith(@region)")
+            else:
+                cds = irgsp_anno.query("type == 'CDS' and Parent.str.startswith(@region.replace('g', 't'))")
+            seqid = "Chr" + str(int(re.match(r'Os(\d{2})', region).group(1)))
+        if len(cds) == 0:
+            logger.warning(f"Your input id {region} could not find any CDS.")
+            continue
         extra_bases = get_extra_bases(system.model)
         size = window_size[1] + extra_bases
         start = max(0, cds["start"].min() - size)
@@ -206,7 +209,7 @@ def crisprprimer(
         if spacers.empty:
             continue
         spacers["seqid"] = seqid
-        spacers["locus_id"] = locus_id
+        spacers["locus_id"] = region
         spacers[["start", "end"]] += start
         spacers["ID"] = (
             seqid
@@ -229,18 +232,27 @@ def crisprprimer(
         spacers = spacers.loc[~spacer.str.contains("TTTT")]
         if spacers.empty:
             continue
-        for e in restriction_enzymes:
-            spacers[e] = spacer.str.contains(RESTRICTION_ENZYMES[e]) | spacer.str.contains(
-                reverse_complement(RESTRICTION_ENZYMES[e])
-            )
-        spacers["in_repeat"] = spacers.apply(lambda row: ((row["start"] >= repeat["start"]) & (row["end"] <= repeat["end"])).any(), axis=1)
+        for enzyme in restriction_enzymes:
+            for i, f in enumerate(flanking):
+                spacer_with_flanking = f[0] + spacer + f[1]
+                key = enzyme + f"_{i}" if len(flanking) > 1 else enzyme
+                enzyme_seq = RESTRICTION_ENZYMES[enzyme]
+                rc_enzyme_seq = reverse_complement(enzyme_seq)
+                spacers[key] = (
+                    spacer_with_flanking.str.contains(enzyme_seq)
+                    | spacer_with_flanking.str.contains(rc_enzyme_seq)
+                )
+                spacers = spacers[~spacers[key]]
         spacers["nuclease"] = system.name
         if blocks_dir is not None:
-            spacers.to_parquet(blocks_dir / "spacers" /f"{locus_id}.parquet", index=False)
+            d = blocks_dir / "spacers" / f"seqid={seqid}"
+            d.mkdir(parents=True, exist_ok=True)
+            spacers.to_parquet(d /f"{region}.parquet")
         spacer_dfs.append(spacers)
         pairs = get_pairs(spacers, window_size, system.model)
         if pairs.empty:
             continue
+        pairs["locus_id"] = region
         pairs["nuclease"] = system.name
         pairs["overlap_with_all_CDS"] = pairs.apply(
             lambda row: ((cds["start"] <= row["end"]) & (cds["end"] >= row["start"])).all(),
@@ -251,7 +263,9 @@ def crisprprimer(
             axis=1,
         )
         if blocks_dir is not None:
-            pairs.to_parquet(blocks_dir / "pairs" / f"{locus_id}.parquet", index=False)
+            d = blocks_dir / "pairs" / f"seqid={seqid}"
+            d.mkdir(parents=True, exist_ok=True)
+            pairs.to_parquet(d / f"{region}.parquet")
         pair_dfs.append(pairs)
     if blocks_dir is None:
         return BioDataFrame(pd.concat(spacer_dfs)), BioDataFrame(pd.concat(pair_dfs))

@@ -1,4 +1,5 @@
 import re
+from typing import Literal
 
 import fsspec
 
@@ -24,14 +25,22 @@ with fsspec.open(
                 MSU2RAP[i] = rap_id
 
 
+def guess_id_system(id: str) -> Literal["MSU", "RAP"] | None:
+    if re.match(r"Os(?:0[1-9]|1[012])g\d{7}", id):
+        return "RAP"
+    elif re.match(r"LOC_Os(?:0[1-9]|1[012])g\d{5}(\.\d+)?", id):
+        return "MSU"
+    else:
+        return None
+
+
 def convert(id: str) -> str | list[str] | None:
-    rap_mo = re.match(r"Os(?:0[1-9]|1[012])g\d{7}", id)
-    if rap_mo is not None:
+    id_system = guess_id_system(id)
+    if id_system is None:
+        raise ValueError(f"Your input id {id} is not RAP id or MSU id.")
+    if id_system == "RAP":
         return RAP2MSU.get(id)
     else:
-        msu_mo = re.match(r"LOC_Os(?:0[1-9]|1[012])g\d{5}(\.\d+)?", id)
-        if msu_mo is None:
-            raise ValueError(f"Your input id {id} is not RAP id or MSU id.")
-        if not msu_mo.group(1):
+        if "." not in id:
             id += ".1"
         return MSU2RAP.get(id)
