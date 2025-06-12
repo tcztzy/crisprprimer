@@ -12,3 +12,8 @@ def test_nuclease():
     assert len(spacers) == 1
     spacer = spacers.iloc[0]
     assert spacer["start"] == 0 and spacer["end"] == 20 and spacer["pam"] == "GGG" and spacer["spacer"] == "A" * 20
+    AsCas12a = Nucleases.AsCas12a.model
+    assert AsCas12a.spacer_length == 23
+    spacers = AsCas12a.find_spacers_on(Seq("TTTA" + ("ACGT" * 20)))
+    spacer = spacers.iloc[0]
+    assert spacer["start"] == 4 and spacer["end"] == 27 and spacer["pam"] == "TTTA" and spacer["spacer"] == ("ACGT" * 6)[:23]
