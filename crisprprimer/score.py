@@ -14,7 +14,7 @@ def cfd_score(spacer: str, protospacer: str, pam: str):
     for i, (s, p) in enumerate(zip(spacer, protospacer)):
         if s != p:
             score *= mm_scores[f"{s}{p}{i + 1}"]
-    score *= pam_scores[pam]
+    score *= pam_scores.get(pam, 0)
     return score
 
 
