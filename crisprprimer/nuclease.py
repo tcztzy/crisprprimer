@@ -57,7 +57,7 @@ class Nuclease(BaseModel, frozen=True):
         df = BioDataFrame()
         if len(start) > 0:
             df["start"] = start + (len(self.pam) if self.pam_side == "5prime" else 0)
-            df["end"] = start + self.spacer_length
+            df["end"] = df["start"] + self.spacer_length
             df["pam"] = (start if self.pam_side == "5prime" else df["end"]).apply(lambda s: str(seq[s : s + len(self.pam)]))
             df["strand"] = "+"
             df["spacer"] = df.apply(
