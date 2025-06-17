@@ -121,6 +121,7 @@ def crisprprimer(
         "BsaI",
     ),
     blocks_dir: Path | None = None,
+    strand: Literal["+", "-"] = "+",
 ) -> BioDataFrame | Path:
     """Design CRISPR primers.
 
@@ -194,9 +195,10 @@ def crisprprimer(
                 raise ValueError(f"Your input id {region} is not RAP id or MSU id.")
             if id_system == "MSU":
                 cds = annotation.query("type == 'CDS' and ID.str.startswith(@region)")
+                seqid = cds["seqid"].unique()[0]
             else:
                 cds = irgsp_anno.query("type == 'CDS' and Parent.str.startswith(@region.replace('g', 't'))")
-            seqid = "Chr" + str(int(re.match(r'Os(\d{2})', region).group(1)))
+                seqid = "Chr" + str(int(re.match(r'Os(\d{2})', region).group(1)))
         if len(cds) == 0:
             logger.warning(f"Your input id {region} could not find any CDS.")
             continue
@@ -233,22 +235,23 @@ def crisprprimer(
         if spacers.empty:
             continue
         for enzyme in restriction_enzymes:
-            for i, f in enumerate(flanking):
-                spacer_with_flanking = f[0] + spacer + f[1]
-                key = enzyme + f"_{i}" if len(flanking) > 1 else enzyme
-                enzyme_seq = RESTRICTION_ENZYMES[enzyme]
-                rc_enzyme_seq = reverse_complement(enzyme_seq)
-                spacers[key] = (
-                    spacer_with_flanking.str.contains(enzyme_seq)
-                    | spacer_with_flanking.str.contains(rc_enzyme_seq)
-                )
-                spacers = spacers[~spacers[key]]
+            flanking5 = spacers["strand"].apply(lambda x: flanking[int(x == strand)][0])
+            flanking3 = spacers["strand"].apply(lambda x: flanking[int(x == strand)][1])
+            spacer_with_flanking = flanking5 + spacer + flanking3
+            enzyme_seq = RESTRICTION_ENZYMES[enzyme]
+            rc_enzyme_seq = reverse_complement(enzyme_seq)
+            spacers = spacers[(
+                (~spacer_with_flanking.str.contains(enzyme_seq).astype(bool))
+                & (~spacer_with_flanking.str.contains(rc_enzyme_seq).astype(bool))
+            )]
         spacers["nuclease"] = system.name
         if blocks_dir is not None:
             d = blocks_dir / "spacers" / f"seqid={seqid}"
             d.mkdir(parents=True, exist_ok=True)
             spacers.to_parquet(d /f"{region}.parquet")
         spacer_dfs.append(spacers)
+        if system.name != "SpCas9":
+            continue
         pairs = get_pairs(spacers, window_size, system.model)
         if pairs.empty:
             continue
