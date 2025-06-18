@@ -15,11 +15,10 @@ from typing import Literal, Sequence
 import fsspec.config
 import pandas as pd
 import tqdm
-from Bio import SeqIO
 from Bio.Seq import reverse_complement
 from Bio.SeqRecord import SeqRecord
 from Bio.SeqUtils import gc_fraction
-from biov import BioDataFrame, read_gff3
+from biov import BioDataFrame, read_fasta, read_gff3
 
 from .id_converter import guess_id_system
 from .nuclease import Nuclease, Nucleases
@@ -51,6 +50,7 @@ def _parse_region(reg: str) -> tuple[str, int, int] | None:
     if m:
         chrom, start, end = m.groups()
         return chrom, int(start) - 1, int(end)
+    return None
 
 
 def get_pairs(
@@ -170,8 +170,7 @@ def crisprprimer(
     AAABNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNVTTT
     ```
     """
-    with fsspec.open("filecache::" + ref, "rt", compression="infer") as f:
-        seqs: dict[str, SeqRecord] = SeqIO.to_dict(SeqIO.parse(f, "fasta"))
+    seqs: dict[str, SeqRecord] = read_fasta(ref)
 
     # build a map from transcript id to locus id
     annotation = read_gff3("https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz")
@@ -198,7 +197,7 @@ def crisprprimer(
                 seqid = cds["seqid"].unique()[0]
             else:
                 cds = irgsp_anno.query("type == 'CDS' and Parent.str.startswith(@region.replace('g', 't'))")
-                seqid = "Chr" + str(int(re.match(r'Os(\d{2})', region).group(1)))
+                seqid = f"Chr{int(region[2:4])}"
         if len(cds) == 0:
             logger.warning(f"Your input id {region} could not find any CDS.")
             continue
@@ -240,15 +239,17 @@ def crisprprimer(
             spacer_with_flanking = flanking5 + spacer + flanking3
             enzyme_seq = RESTRICTION_ENZYMES[enzyme]
             rc_enzyme_seq = reverse_complement(enzyme_seq)
-            spacers = spacers[(
-                (~spacer_with_flanking.str.contains(enzyme_seq).astype(bool))
-                & (~spacer_with_flanking.str.contains(rc_enzyme_seq).astype(bool))
-            )]
+            spacers = spacers[
+                (
+                    (~spacer_with_flanking.str.contains(enzyme_seq).astype(bool))
+                    & (~spacer_with_flanking.str.contains(rc_enzyme_seq).astype(bool))
+                )
+            ]
         spacers["nuclease"] = system.name
         if blocks_dir is not None:
             d = blocks_dir / "spacers" / f"seqid={seqid}"
             d.mkdir(parents=True, exist_ok=True)
-            spacers.to_parquet(d /f"{region}.parquet")
+            spacers.to_parquet(d / f"{region}.parquet")
         spacer_dfs.append(spacers)
         if system.name != "SpCas9":
             continue
