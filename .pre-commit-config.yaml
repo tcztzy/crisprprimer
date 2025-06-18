@@ -7,9 +7,10 @@ repos:
     -   id: trailing-whitespace
         exclude: renv/activate.R
     -   id: end-of-file-fixer
-        exclude: crisprprimer/restriction_enzymes.json
+        exclude: crisprprimer/.+\.json
     -   id: check-yaml
     -   id: check-added-large-files
+        exclude: crisprprimer/NAU2MSU\.json
 -   repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.12.0
     hooks:

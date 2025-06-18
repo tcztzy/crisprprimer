@@ -1,10 +1,14 @@
+import json
 import re
+from pathlib import Path
 from typing import Literal
 
 import fsspec
 
 RAP2MSU: dict[str, list[str] | None] = {}
 MSU2RAP: dict[str, str | None] = {}
+NAU2MSU: dict[str, str] = json.loads((Path(__file__).parent / "NAU2MSU.json").read_text())
+MSU2NAU: dict[str, str] = {v: k for k, v in NAU2MSU.items()}
 
 map_file = "https://rapdb.dna.affrc.go.jp/download/archive/RAP-MSU_2025-03-19.txt.gz"
 with fsspec.open(
