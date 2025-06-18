@@ -9,6 +9,7 @@ from pydantic import BaseModel, field_validator
 
 class Nuclease(BaseModel, frozen=True):
     """Nuclease model."""
+
     pam: Seq
     cut_sites: tuple[int, int]
     """PAM sequence"""
@@ -58,7 +59,9 @@ class Nuclease(BaseModel, frozen=True):
         if len(start) > 0:
             df["start"] = start + (len(self.pam) if self.pam_side == "5prime" else 0)
             df["end"] = df["start"] + self.spacer_length
-            df["pam"] = (start if self.pam_side == "5prime" else df["end"]).apply(lambda s: str(seq[s : s + len(self.pam)]))
+            df["pam"] = (start if self.pam_side == "5prime" else df["end"]).apply(
+                lambda s: str(seq[s : s + len(self.pam)])
+            )
             df["strand"] = "+"
             df["spacer"] = df.apply(
                 lambda row: str(seq[row["start"] : row["end"]]),
@@ -78,12 +81,15 @@ class Nuclease(BaseModel, frozen=True):
                 lambda row: str(seq[row["start"] : row["end"]].reverse_complement()),
                 axis=1,
             )
+        if df.empty and reverse_df.empty:
+            return df
         df = BioDataFrame(pd.concat([d for d in [df, reverse_df] if not d.empty], ignore_index=True))
         return df
 
 
 SpCas9 = Nuclease(cut_sites=-3, pam="NGG", spacer_range=(-20, 0))
 AsCas12 = Nuclease(cut_sites=(22, 27), pam="TTTV", spacer_range=(4, 27))
+
 
 class Nucleases(Enum):
     SpCas9 = SpCas9
