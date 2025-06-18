@@ -100,6 +100,38 @@ def get_extra_bases(
         return 2 * max(nuclease.cut_sites) + 3
 
 
+def _exclude_gc(spacers: BioDataFrame) -> BioDataFrame:
+    _gc_fraction = spacers["spacer"].apply(gc_fraction)
+    return spacers[(_gc_fraction >= 0.2) & (_gc_fraction <= 0.8)]
+
+
+def _exclude_polyT(
+    spacers: BioDataFrame,
+) -> BioDataFrame:
+    return spacers[~spacers["spacer"].str.contains("TTTT")]
+
+
+def _exclude_restriction_enzymes(
+    spacers: BioDataFrame,
+    restriction_enzymes: Sequence[str],
+    flanking: tuple[tuple[str, str], tuple[str, str]],
+    strand: Literal["+", "-"] = "+",
+) -> BioDataFrame:
+    for enzyme in restriction_enzymes:
+        flanking5 = spacers["strand"].apply(lambda x: flanking[int(x == strand)][0])
+        flanking3 = spacers["strand"].apply(lambda x: flanking[int(x == strand)][1])
+        spacer_with_flanking = flanking5 + spacers["spacer"] + flanking3
+        enzyme_seq = RESTRICTION_ENZYMES[enzyme]
+        rc_enzyme_seq = reverse_complement(enzyme_seq)
+        spacers = spacers[
+            (
+                (~spacer_with_flanking.str.contains(enzyme_seq).astype(bool))
+                & (~spacer_with_flanking.str.contains(rc_enzyme_seq).astype(bool))
+            )
+        ]
+    return spacers
+
+
 def crisprprimer(
     ref: Literal[
         "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/IRGSP-1.0_genome.fasta.gz",
@@ -115,7 +147,7 @@ def crisprprimer(
     regions: list[str] | None = None,
     window_size: tuple[int, int] = (37, 70),
     system: Nucleases = Nucleases.SpCas9,
-    flanking: Sequence[tuple[str, str]] = (("GGCG", "GTTT"), ("TGTG", "GTTT")),
+    flanking: tuple[tuple[str, str], tuple[str, str]] = (("GGCG", "GTTT"), ("TGTG", "GTTT")),
     restriction_enzymes: Sequence[str] = (
         "BbsI",
         "BsaI",
@@ -141,12 +173,17 @@ def crisprprimer(
         The system of the sequence. Default: System.CAS9.
     flanking : Sequence[tuple[str, str]], optional
         The flanking sequences, each tuple is a pair of flanking sequences. Default: (("GGCG", "GTTT"), ("TGTG", "GTTT")). It makes pairs of spacer different among strands.
-    style : Style, optional
-        The style of the sequence. Default: Style.DOUBLE_STRANDED.
-    prohibited_sequences : Sequence[Seq], optional
-        The prohibited sequences. Default: BbsI, BsaI, and TTTT.
-    verbose : bool, optional
-        Whether to verbose output. Default: False.
+    restriction_enzymes : Sequence[str], optional
+        The restriction enzymes to exclude. Default: ("BbsI", "BsaI").
+    blocks_dir : Path | None, optional
+        The directory to store the intermediate results. If None, the results will not be stored.
+    strand : Literal["+", "-"], optional
+        The strand to search for CRISPR primers. Default: "+".
+
+    Returns
+    -------
+    BioDataFrame | Path
+        The spacers and pairs. If `blocks_dir` is provided, return the path to the directory.
 
     Notes
     -----
@@ -209,6 +246,7 @@ def crisprprimer(
         spacers = system.model.find_spacers_on(target_seq.seq)
         if spacers.empty:
             continue
+        spacers["nuclease"] = system.name
         spacers["seqid"] = seqid
         spacers["locus_id"] = region
         spacers[["start", "end"]] += start
@@ -222,30 +260,13 @@ def crisprprimer(
             + spacers["strand"]
             + "strand)"
         )
-        spacer = spacers["spacer"]
-        spacers["gc_fraction"] = spacer.apply(gc_fraction)
-        spacers = spacers[spacers["gc_fraction"] >= 0.2]
+        spacers = _exclude_gc(spacers)
         if spacers.empty:
             continue
-        spacers = spacers[spacers["gc_fraction"] <= 0.8]
+        spacers = _exclude_polyT(spacers)
         if spacers.empty:
             continue
-        spacers = spacers.loc[~spacer.str.contains("TTTT")]
-        if spacers.empty:
-            continue
-        for enzyme in restriction_enzymes:
-            flanking5 = spacers["strand"].apply(lambda x: flanking[int(x == strand)][0])
-            flanking3 = spacers["strand"].apply(lambda x: flanking[int(x == strand)][1])
-            spacer_with_flanking = flanking5 + spacer + flanking3
-            enzyme_seq = RESTRICTION_ENZYMES[enzyme]
-            rc_enzyme_seq = reverse_complement(enzyme_seq)
-            spacers = spacers[
-                (
-                    (~spacer_with_flanking.str.contains(enzyme_seq).astype(bool))
-                    & (~spacer_with_flanking.str.contains(rc_enzyme_seq).astype(bool))
-                )
-            ]
-        spacers["nuclease"] = system.name
+        spacers = _exclude_restriction_enzymes(spacers, restriction_enzymes, flanking, strand)
         if blocks_dir is not None:
             d = blocks_dir / "spacers" / f"seqid={seqid}"
             d.mkdir(parents=True, exist_ok=True)
