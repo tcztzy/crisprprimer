@@ -21,7 +21,3 @@ repos:
     hooks:
     -   id: mypy
         additional_dependencies: [pydantic]
--   repo: https://github.com/perltidy/perltidy
-    rev: '20250311.02'
-    hooks:
-    -   id: perltidy
