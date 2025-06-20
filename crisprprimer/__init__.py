@@ -19,10 +19,11 @@ from Bio.Seq import reverse_complement
 from Bio.SeqRecord import SeqRecord
 from Bio.SeqUtils import gc_fraction
 from biov import BioDataFrame, read_fasta, read_gff3
+from biov.executables import blat
 
 from .id_converter import guess_id_system
 from .nuclease import Nuclease, Nucleases
-from .score import pair_score
+from .score import cfd_score, pair_score
 
 appname = __package__ or "crisprprimer"
 
@@ -43,6 +44,42 @@ fsspec.config.conf["filecache"] = {
 }
 BASE_PATH = Path(__file__).parent
 RESTRICTION_ENZYMES = json.loads((BASE_PATH / "restriction_enzymes.json").read_text())
+GENE_FAMILIES = {
+    "EL5": {
+        "Os02g0559800",
+        "Os02g0560200",
+        "Os02g0560600",
+        "Os02g0561000",
+        "Os02g0561400",
+        "Os02g0561800",
+        "LOC_Os02g35329",
+        "LOC_Os02g35365",
+        "LOC_Os02g35347",
+    },
+}
+_BLAT_COLUMNS = [  # Same as output from https://genome.ucsc.edu/cgi-bin/hgBlat
+    "matches",
+    "misMatches",
+    "repMatches",
+    "nCount",
+    "qNumInsert",
+    "qBaseInsert",
+    "tNumInsert",
+    "tBaseInsert",
+    "strand",
+    "qName",
+    "qSize",
+    "qStart",
+    "qEnd",
+    "tName",
+    "tSize",
+    "tStart",
+    "tEnd",
+    "blockCount",
+    "blockSizes",
+    "qStarts",
+    "tStarts",
+]
 
 
 def _parse_region(reg: str) -> tuple[str, int, int] | None:
@@ -81,6 +118,10 @@ def get_pairs(
                     "end": end,
                     "spacer1": spacer1["ID"],
                     "spacer2": spacer2["ID"],
+                    "spacer1_seq": spacer1["spacer"],
+                    "spacer2_seq": spacer2["spacer"],
+                    "spacer1_with_linker": "gcggtctcaggcg" + spacer1["spacer"] + "gttttagagctagaaatagcaag",
+                    "spacer2_with_linker": "ttggtctctaaac" + reverse_complement(spacer2["spacer"]) + "cacacaagcgacagc",
                     "window_size": ws,
                 }
             )
@@ -132,6 +173,121 @@ def _exclude_restriction_enzymes(
     return spacers
 
 
+def _blat(
+    ref: str,
+    seq: str,
+    cache_dir: Path | None = None,
+):
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        subdir = cache_dir / f"5-mer={seq[:5]}"
+        if subdir.exists():
+            if seq in (df := pd.read_parquet(subdir))["qName"].values:
+                return df[df["qName"] == seq].copy()
+        else:
+            df = pd.DataFrame(columns=_BLAT_COLUMNS)
+        result = blat(ref, seq, minMatch=0, minScore=18, stepSize=5, fine=True)
+        df = pd.concat([df, result], ignore_index=True)
+        df["5-mer"] = seq[:5]
+        df.to_parquet(cache_dir, partition_cols=["5-mer"], existing_data_behavior="delete_matching")
+        return result
+    else:
+        return blat(ref, seq, minMatch=0, minScore=18, stepSize=5, fine=True)
+
+
+def get_pam(row, seqs):
+    tName = row["tName"]
+    tStart = row["tStart"]
+    tEnd = row["tEnd"]
+    strand = row["strand"]
+    if strand == "+":
+        return str(seqs[tName][tEnd + 1 : tEnd + 3].seq).upper()
+    else:
+        return str(seqs[tName][tStart - 3 : tStart - 1].seq.reverse_complement()).upper()
+
+
+def get_protospacer(row, seqs):
+    tName = row["tName"]
+    strand = row["strand"]
+    if row["blockCount"] == 2:
+        blockSizes = [int(size) for size in row["blockSizes"].split(",")[:-1]]
+        qStarts = [int(start) for start in row["qStarts"].split(",")[:-1]]
+        tStarts = [int(start) for start in row["tStarts"].split(",")[:-1]]
+        # get biggest block's qStart & tStart
+        if blockSizes[0] > blockSizes[1]:
+            qStart = qStarts[0]
+            qEnd = qStart + blockSizes[0]
+            tStart = tStarts[0]
+            tEnd = tStart + blockSizes[0]
+        else:
+            qStart = qStarts[1]
+            qEnd = qStarts[1] + blockSizes[1]
+            tStart = tStarts[1]
+            tEnd = tStart + blockSizes[1]
+    else:
+        tStart = row["tStart"]
+        tEnd = row["tEnd"]
+
+        qStart = row["qStart"]
+        qEnd = row["qEnd"]
+    if strand == "+":
+        return str(seqs[tName][tStart - qStart : tEnd - qEnd + 20].seq).upper()
+    else:
+        return str(seqs[tName][tStart - qStart : tEnd - qEnd + 20].seq.reverse_complement()).upper()
+
+
+def _off_target(
+    ref: str,
+    seqs: dict[str, SeqRecord],
+    gff: BioDataFrame,
+    locus_id: str,
+    query: str,
+    blat_cache_dir: Path | None = None,
+):
+    for genes in GENE_FAMILIES.values():
+        if locus_id in genes:
+            genes_df = gff[gff["ID"].isin(genes)]
+            break
+    else:
+        genes_df = gff.query("ID == @locus_id").copy()
+    # query string not in all members of one gene family
+    qs = " and ".join(
+        [
+            f"(tName != '{gene['seqid']}' or tStart >= {gene['end']} or tEnd <= {gene['start']})"
+            for _, gene in genes_df.iterrows()
+        ]
+        + ["blockCount <= 2"]
+    )
+    blat_result = _blat(ref, query, cache_dir=blat_cache_dir)
+    candidates = blat_result.query(qs).copy()
+    if len(candidates) == 0:
+        return False
+    candidates["pam"] = candidates.apply(partial(get_pam, seqs=seqs), axis=1)
+    candidates["protospacer"] = candidates.apply(partial(get_protospacer, seqs=seqs), axis=1)
+    candidates = candidates[~candidates["protospacer"].str.contains("N") & ~candidates["pam"].str.contains("N")]
+    candidates["score"] = candidates.apply(lambda row: cfd_score(row["qName"], row["protospacer"], row["pam"]), axis=1)
+    return (candidates["score"] > 0.2).any()
+
+
+def _exclude_off_targets(
+    spacers: BioDataFrame, ref: str, seqs: dict[str, SeqRecord], gff: BioDataFrame, blat_cache_dir: Path | None = None
+):
+    return spacers[
+        ~spacers.apply(lambda row: _off_target(ref, seqs, gff, row["locus_id"], row["spacer"], blat_cache_dir), axis=1)
+    ]
+
+
+def _on_target(ind: str, ind_seqs: dict[str, SeqRecord], query: str, ind_blat_cache_dir: Path | None = None):
+    result = _blat(ind, query, cache_dir=ind_blat_cache_dir).query("matches == 20 and blockCount == 1")
+    return len(result) == 1 and get_pam(result.iloc[0], ind_seqs) == "GG"
+
+
+def _on_target_in_ind(
+    ind: str, ind_seqs: dict[str, SeqRecord], spacers: BioDataFrame, ind_blat_cache_dir: Path | None = None
+):
+    return spacers[spacers.apply(lambda row: _on_target(ind, ind_seqs, row["spacer"], ind_blat_cache_dir), axis=1)]
+
+
 def crisprprimer(
     ref: Literal[
         "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/IRGSP-1.0_genome.fasta.gz",
@@ -154,6 +310,9 @@ def crisprprimer(
     ),
     blocks_dir: Path | None = None,
     strand: Literal["+", "-"] = "+",
+    ind: str | None = None,
+    ref_blat_cache_dir: Path | None = None,
+    ind_blat_cache_dir: Path | None = None,
 ) -> BioDataFrame | Path:
     """Design CRISPR primers.
 
@@ -179,6 +338,12 @@ def crisprprimer(
         The directory to store the intermediate results. If None, the results will not be stored.
     strand : Literal["+", "-"], optional
         The strand to search for CRISPR primers. Default: "+".
+    ind : str | None, optional
+        The individual genome sequence to search for CRISPR primers. Default: None.
+    ref_blat_cache_dir : Path | None, optional
+        The directory to store the BLAT results for reference genome. If None, the results will not be stored.
+    ind_blat_cache_dir : Path | None, optional
+        The directory to store the BLAT results for cultivar. If None, the results will not be stored.
 
     Returns
     -------
@@ -220,6 +385,10 @@ def crisprprimer(
         regions = annotation.query("type == 'gene' and seqid in @seqs")["ID"].to_list()
     spacer_dfs = []
     pair_dfs = []
+    if ind is not None:
+        ind_seqs = read_fasta(ind)
+    else:
+        ind_seqs = None
     for region in tqdm.tqdm(regions):
         parsed = _parse_region(region)
         if parsed is not None:
@@ -267,6 +436,15 @@ def crisprprimer(
         if spacers.empty:
             continue
         spacers = _exclude_restriction_enzymes(spacers, restriction_enzymes, flanking, strand)
+        if spacers.empty:
+            continue
+        spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir)
+        if spacers.empty:
+            continue
+        if ind_seqs is not None and ind is not None:
+            spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir)
+            if spacers.empty:
+                continue
         if blocks_dir is not None:
             d = blocks_dir / "spacers" / f"seqid={seqid}"
             d.mkdir(parents=True, exist_ok=True)
