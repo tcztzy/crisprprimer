@@ -303,6 +303,7 @@ def _crispr_for_one_region(
     ind_seqs: dict[str, SeqRecord] | None = None,
     ref_blat_cache_dir: Path | None = None,
     ind_blat_cache_dir: Path | None = None,
+    processing: Literal["pre", "post"] = "pre",
 ):
     parsed = _parse_region(region)
     if parsed is not None:
@@ -349,13 +350,14 @@ def _crispr_for_one_region(
     spacers = _exclude_restriction_enzymes(spacers, restriction_enzymes, flanking, strand)
     if spacers.empty:
         return None
-    spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir)
-    if spacers.empty:
-        return None
-    if ind_seqs is not None and ind is not None:
-        spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir)
+    if processing == "pre":
+        spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir)
         if spacers.empty:
             return None
+        if ind_seqs is not None and ind is not None:
+            spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir)
+            if spacers.empty:
+                return None
     if blocks_dir is not None:
         d = blocks_dir / "spacers" / f"seqid={seqid}"
         d.mkdir(parents=True, exist_ok=True)
@@ -375,6 +377,22 @@ def _crispr_for_one_region(
         partial(pair_score, cds=cds, dist=abs(system.model.cut_sites[1])),
         axis=1,
     )
+    if processing == "post":
+        for i, row in pairs.iterrows():
+            if not _off_target(
+                ref, seqs, annotation, row["locus_id"], row["spacer1_seq"], ref_blat_cache_dir
+            ) and not _off_target(ref, seqs, annotation, row["locus_id"], row["spacer2_seq"], ref_blat_cache_dir):
+                if ind_seqs is not None and ind is not None:
+                    if _on_target(ind, ind_seqs, row["spacer1_seq"], ind_blat_cache_dir) and _on_target(
+                        ind, ind_seqs, row["spacer2_seq"], ind_blat_cache_dir
+                    ):
+                        pairs = pairs.iloc[[i]]
+                        break
+                else:
+                    pairs = pairs.iloc[[i]]
+                    break
+        else:
+            return None
     if blocks_dir is not None:
         d = blocks_dir / "pairs" / f"seqid={seqid}"
         d.mkdir(parents=True, exist_ok=True)
@@ -406,6 +424,7 @@ def crisprprimer(
     ind: str | None = None,
     ref_blat_cache_dir: Path | None = None,
     ind_blat_cache_dir: Path | None = None,
+    processing: Literal["pre", "post"] = "pre",
 ):
     """Design CRISPR primers.
 
@@ -437,6 +456,8 @@ def crisprprimer(
         The directory to store the BLAT results for reference genome. If None, the results will not be stored.
     ind_blat_cache_dir : Path | None, optional
         The directory to store the BLAT results for cultivar. If None, the results will not be stored.
+    processing : Literal["pre", "post"], optional
+        Whether to process the spacers before or after pairing, post-processing would be much faster but would not filter out all off-targets. Default: "pre".
 
     Notes
     -----
@@ -486,4 +507,5 @@ def crisprprimer(
             ind_seqs,
             ref_blat_cache_dir,
             ind_blat_cache_dir,
+            processing=processing,
         )
