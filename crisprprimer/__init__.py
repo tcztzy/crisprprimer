@@ -288,6 +288,99 @@ def _on_target_in_ind(
     return spacers[spacers.apply(lambda row: _on_target(ind, ind_seqs, row["spacer"], ind_blat_cache_dir), axis=1)]
 
 
+def _crispr_for_one_region(
+    region: str,
+    annotation: BioDataFrame,
+    system: Nucleases,
+    window_size: tuple[int, int],
+    seqs: dict[str, SeqRecord],
+    ref: str,
+    restriction_enzymes: Sequence[str],
+    flanking: tuple[tuple[str, str], tuple[str, str]],
+    strand: Literal["+", "-"] = "+",
+    blocks_dir: Path | None = None,
+    ind: str | None = None,
+    ind_seqs: dict[str, SeqRecord] | None = None,
+    ref_blat_cache_dir: Path | None = None,
+    ind_blat_cache_dir: Path | None = None,
+):
+    parsed = _parse_region(region)
+    if parsed is not None:
+        seqid, start, end = parsed
+        cds = annotation.query("type == 'CDS' and seqid == @seqid and start >= @start and end <= @end")
+    else:
+        id_system = guess_id_system(region)
+        if id_system is None:
+            raise ValueError(f"Your input id {region} is not RAP id or MSU id.")
+        if id_system == "MSU":
+            cds = annotation.query("type == 'CDS' and ID.str.startswith(@region)")
+            seqid = cds["seqid"].unique()[0]
+    if len(cds) == 0:
+        logger.warning(f"Your input id {region} could not find any CDS.")
+        return None
+    extra_bases = get_extra_bases(system.model)
+    size = window_size[1] + extra_bases
+    start = max(0, cds["start"].min() - size)
+    end = min(cds["end"].max() + size, len(seqs[seqid]))
+    target_seq = seqs[seqid][start:end].upper()
+    spacers = system.model.find_spacers_on(target_seq.seq)
+    if spacers.empty:
+        return None
+    spacers["nuclease"] = system.name
+    spacers["seqid"] = seqid
+    spacers["locus_id"] = region
+    spacers[["start", "end"]] += start
+    spacers["ID"] = (
+        seqid
+        + ":"
+        + (spacers["start"] + 1).astype(str)
+        + ".."
+        + spacers["end"].astype(str)
+        + " ("
+        + spacers["strand"]
+        + "strand)"
+    )
+    spacers = _exclude_gc(spacers)
+    if spacers.empty:
+        return None
+    spacers = _exclude_polyT(spacers)
+    if spacers.empty:
+        return None
+    spacers = _exclude_restriction_enzymes(spacers, restriction_enzymes, flanking, strand)
+    if spacers.empty:
+        return None
+    spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir)
+    if spacers.empty:
+        return None
+    if ind_seqs is not None and ind is not None:
+        spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir)
+        if spacers.empty:
+            return None
+    if blocks_dir is not None:
+        d = blocks_dir / "spacers" / f"seqid={seqid}"
+        d.mkdir(parents=True, exist_ok=True)
+        spacers.to_parquet(d / f"{region}.parquet")
+    if system.name != "SpCas9":
+        return None
+    pairs = get_pairs(spacers, window_size, system.model)
+    if pairs.empty:
+        return None
+    pairs["locus_id"] = region
+    pairs["nuclease"] = system.name
+    pairs["overlap_with_all_CDS"] = pairs.apply(
+        lambda row: ((cds["start"] <= row["end"]) & (cds["end"] >= row["start"])).all(),
+        axis=1,
+    )
+    pairs["score"] = pairs.apply(
+        partial(pair_score, cds=cds, dist=abs(system.model.cut_sites[1])),
+        axis=1,
+    )
+    if blocks_dir is not None:
+        d = blocks_dir / "pairs" / f"seqid={seqid}"
+        d.mkdir(parents=True, exist_ok=True)
+        pairs.to_parquet(d / f"{region}.parquet")
+
+
 def crisprprimer(
     ref: Literal[
         "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/IRGSP-1.0_genome.fasta.gz",
@@ -313,7 +406,7 @@ def crisprprimer(
     ind: str | None = None,
     ref_blat_cache_dir: Path | None = None,
     ind_blat_cache_dir: Path | None = None,
-) -> BioDataFrame | Path:
+):
     """Design CRISPR primers.
 
     Parameters
@@ -345,11 +438,6 @@ def crisprprimer(
     ind_blat_cache_dir : Path | None, optional
         The directory to store the BLAT results for cultivar. If None, the results will not be stored.
 
-    Returns
-    -------
-    BioDataFrame | Path
-        The spacers and pairs. If `blocks_dir` is provided, return the path to the directory.
-
     Notes
     -----
     Double-stranded
@@ -375,102 +463,27 @@ def crisprprimer(
     seqs: dict[str, SeqRecord] = read_fasta(ref)
 
     # build a map from transcript id to locus id
-    annotation = read_gff3("https://rice.uga.edu/osa1r7_download/osa1_r7.all_models.gff3.gz")
-    irgsp_anno = read_gff3(
-        "tar://IRGSP-1.0_representative/transcripts.gff::"
-        "https://rapdb.dna.affrc.go.jp/download/archive/irgsp1/"
-        "IRGSP-1.0_representative_2025-03-19.tar.gz"
-    )
+    annotation = read_gff3(gff)
     if regions is None:
         regions = annotation.query("type == 'gene' and seqid in @seqs")["ID"].to_list()
-    spacer_dfs = []
-    pair_dfs = []
     if ind is not None:
         ind_seqs = read_fasta(ind)
     else:
         ind_seqs = None
     for region in tqdm.tqdm(regions):
-        parsed = _parse_region(region)
-        if parsed is not None:
-            seqid, start, end = parsed
-            cds = annotation.query("type == 'CDS' and seqid == @seqid and start >= @start and end <= @end")
-        else:
-            id_system = guess_id_system(region)
-            if id_system is None:
-                raise ValueError(f"Your input id {region} is not RAP id or MSU id.")
-            if id_system == "MSU":
-                cds = annotation.query("type == 'CDS' and ID.str.startswith(@region)")
-                seqid = cds["seqid"].unique()[0]
-            else:
-                cds = irgsp_anno.query("type == 'CDS' and Parent.str.startswith(@region.replace('g', 't'))")
-                seqid = f"Chr{int(region[2:4])}"
-        if len(cds) == 0:
-            logger.warning(f"Your input id {region} could not find any CDS.")
-            continue
-        extra_bases = get_extra_bases(system.model)
-        size = window_size[1] + extra_bases
-        start = max(0, cds["start"].min() - size)
-        end = min(cds["end"].max() + size, len(seqs[seqid]))
-        target_seq = seqs[seqid][start:end].upper()
-        spacers = system.model.find_spacers_on(target_seq.seq)
-        if spacers.empty:
-            continue
-        spacers["nuclease"] = system.name
-        spacers["seqid"] = seqid
-        spacers["locus_id"] = region
-        spacers[["start", "end"]] += start
-        spacers["ID"] = (
-            seqid
-            + ":"
-            + (spacers["start"] + 1).astype(str)
-            + ".."
-            + spacers["end"].astype(str)
-            + " ("
-            + spacers["strand"]
-            + "strand)"
+        _crispr_for_one_region(
+            region,
+            annotation,
+            system,
+            window_size,
+            seqs,
+            ref,
+            restriction_enzymes,
+            flanking,
+            strand,
+            blocks_dir,
+            ind,
+            ind_seqs,
+            ref_blat_cache_dir,
+            ind_blat_cache_dir,
         )
-        spacers = _exclude_gc(spacers)
-        if spacers.empty:
-            continue
-        spacers = _exclude_polyT(spacers)
-        if spacers.empty:
-            continue
-        spacers = _exclude_restriction_enzymes(spacers, restriction_enzymes, flanking, strand)
-        if spacers.empty:
-            continue
-        spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir)
-        if spacers.empty:
-            continue
-        if ind_seqs is not None and ind is not None:
-            spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir)
-            if spacers.empty:
-                continue
-        if blocks_dir is not None:
-            d = blocks_dir / "spacers" / f"seqid={seqid}"
-            d.mkdir(parents=True, exist_ok=True)
-            spacers.to_parquet(d / f"{region}.parquet")
-        spacer_dfs.append(spacers)
-        if system.name != "SpCas9":
-            continue
-        pairs = get_pairs(spacers, window_size, system.model)
-        if pairs.empty:
-            continue
-        pairs["locus_id"] = region
-        pairs["nuclease"] = system.name
-        pairs["overlap_with_all_CDS"] = pairs.apply(
-            lambda row: ((cds["start"] <= row["end"]) & (cds["end"] >= row["start"])).all(),
-            axis=1,
-        )
-        pairs["score"] = pairs.apply(
-            partial(pair_score, cds=cds, dist=abs(system.model.cut_sites[1])),
-            axis=1,
-        )
-        if blocks_dir is not None:
-            d = blocks_dir / "pairs" / f"seqid={seqid}"
-            d.mkdir(parents=True, exist_ok=True)
-            pairs.to_parquet(d / f"{region}.parquet")
-        pair_dfs.append(pairs)
-    if blocks_dir is None:
-        return BioDataFrame(pd.concat(spacer_dfs)), BioDataFrame(pd.concat(pair_dfs))
-    else:
-        return blocks_dir / "spacers", blocks_dir / "pairs"
