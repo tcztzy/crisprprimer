@@ -1,7 +1,9 @@
 import pytest
 from Bio.Seq import Seq
+from Bio.SeqRecord import SeqRecord
+from Bio.SeqUtils import nt_search
 
-from crisprprimer import Nuclease, Nucleases
+from crisprprimer import Nuclease, Nucleases, get_pam
 
 
 def test_nuclease_creation():
@@ -66,3 +68,22 @@ def test_nucleases_enum():
     assert Nucleases.SpCas9.model.pam == "NGG"
     assert Nucleases.AsCas12a.model.pam == "TTTV"
     assert Nucleases.SpCas9.value == "SpCas9"
+
+
+def test_get_pam():
+    # Mock data for testing
+    mock_row = {"tName": "chr1", "tStart": 80, "tEnd": 100, "strand": "+", "blockCount": 1}
+    mock_seqs = {"chr1": SeqRecord(Seq("A" * 100 + "GGGCC" + "A" * 100))}
+
+    # Test 3' PAM on positive strand
+    pam = get_pam(mock_row, mock_seqs, Nucleases.SpCas9.model)
+    assert len(nt_search(pam, "NGG")) == 2
+
+    # Test 3' PAM on negative strand
+    mock_row = {"tName": "chr1", "tStart": 106, "tEnd": 126, "strand": "-", "blockCount": 1}
+    pam = get_pam(mock_row, mock_seqs, Nucleases.SpCas9.model)
+    assert len(nt_search(pam, "NGG")) == 2
+
+    mock_row = {"tName": "chr1", "tStart": 81, "tEnd": 104, "strand": "-", "blockCount": 1}
+    pam = get_pam(mock_row, mock_seqs, Nucleases.AsCas12a.model)
+    assert len(nt_search(pam, "TTTV")) == 2

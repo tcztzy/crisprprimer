@@ -17,12 +17,12 @@ import pandas as pd
 import tqdm
 from Bio.Seq import reverse_complement
 from Bio.SeqRecord import SeqRecord
-from Bio.SeqUtils import gc_fraction
+from Bio.SeqUtils import gc_fraction, nt_search
 from biov import BioDataFrame, read_fasta, read_gff3
 from biov.executables import blat
 
 from .id_converter import guess_id_system
-from .nuclease import Nuclease, Nucleases
+from .nuclease import Nuclease, Nucleases, SpCas9
 from .score import cfd_score, pair_score
 
 appname = __package__ or "crisprprimer"
@@ -195,15 +195,35 @@ def _blat(
         return blat(ref, seq, minMatch=0, minScore=18, stepSize=5, fine=True)
 
 
-def get_pam(row, seqs):
+def get_pam(row, seqs, nuclease: Nuclease = SpCas9):
     tName = row["tName"]
     tStart = row["tStart"]
     tEnd = row["tEnd"]
     strand = row["strand"]
-    if strand == "+":
-        return str(seqs[tName][tEnd + 1 : tEnd + 3].seq).upper()
+    if nuclease.pam_side == "3prime":
+        if strand == "+":
+            return str(
+                seqs[tName][tEnd + nuclease.spacer_range[1] : tEnd + nuclease.spacer_range[1] + len(nuclease.pam)].seq
+            ).upper()
+        else:
+            return str(
+                seqs[tName][
+                    tStart - nuclease.spacer_range[1] - len(nuclease.pam) : tStart - nuclease.spacer_range[1]
+                ].seq.reverse_complement()
+            ).upper()
     else:
-        return str(seqs[tName][tStart - 3 : tStart - 1].seq.reverse_complement()).upper()
+        if strand == "+":
+            return str(
+                seqs[tName][
+                    tStart - nuclease.spacer_range[0] : tStart - nuclease.spacer_range[0] + len(nuclease.pam)
+                ].seq
+            ).upper()
+        else:
+            return str(
+                seqs[tName][
+                    tEnd + nuclease.spacer_range[0] - len(nuclease.pam) : tEnd + nuclease.spacer_range[0]
+                ].seq.reverse_complement()
+            ).upper()
 
 
 def get_protospacer(row, seqs):
@@ -243,6 +263,7 @@ def _off_target(
     locus_id: str,
     query: str,
     blat_cache_dir: Path | None = None,
+    nuclease: Nuclease = SpCas9,
 ):
     for genes in GENE_FAMILIES.values():
         if locus_id in genes:
@@ -262,30 +283,58 @@ def _off_target(
     candidates = blat_result.query(qs).copy()
     if len(candidates) == 0:
         return False
-    candidates["pam"] = candidates.apply(partial(get_pam, seqs=seqs), axis=1)
+    candidates["pam"] = candidates.apply(partial(get_pam, seqs=seqs, nuclease=nuclease), axis=1)
     candidates["protospacer"] = candidates.apply(partial(get_protospacer, seqs=seqs), axis=1)
     candidates = candidates[~candidates["protospacer"].str.contains("N") & ~candidates["pam"].str.contains("N")]
-    candidates["score"] = candidates.apply(lambda row: cfd_score(row["qName"], row["protospacer"], row["pam"]), axis=1)
-    return (candidates["score"] > 0.2).any()
+    if str(nuclease.pam) == "NGG":
+        candidates["score"] = candidates.apply(
+            lambda row: cfd_score(row["qName"], row["protospacer"], row["pam"][1:]), axis=1
+        )
+        return (candidates["score"] > 0.2).any()
+    else:
+        return len(candidates.query(f"matches == {nuclease.spacer_length} and blockCount == 1")) > 1
 
 
 def _exclude_off_targets(
-    spacers: BioDataFrame, ref: str, seqs: dict[str, SeqRecord], gff: BioDataFrame, blat_cache_dir: Path | None = None
+    spacers: BioDataFrame,
+    ref: str,
+    seqs: dict[str, SeqRecord],
+    gff: BioDataFrame,
+    blat_cache_dir: Path | None = None,
+    nuclease: Nuclease = SpCas9,
 ):
     return spacers[
-        ~spacers.apply(lambda row: _off_target(ref, seqs, gff, row["locus_id"], row["spacer"], blat_cache_dir), axis=1)
+        ~spacers.apply(
+            lambda row: _off_target(ref, seqs, gff, row["locus_id"], row["spacer"], blat_cache_dir, nuclease), axis=1
+        )
     ]
 
 
-def _on_target(ind: str, ind_seqs: dict[str, SeqRecord], query: str, ind_blat_cache_dir: Path | None = None):
-    result = _blat(ind, query, cache_dir=ind_blat_cache_dir).query("matches == 20 and blockCount == 1")
-    return len(result) == 1 and get_pam(result.iloc[0], ind_seqs) == "GG"
+def _on_target(
+    ind: str,
+    ind_seqs: dict[str, SeqRecord],
+    query: str,
+    ind_blat_cache_dir: Path | None = None,
+    nuclease: Nuclease = SpCas9,
+):
+    result = _blat(ind, query, cache_dir=ind_blat_cache_dir).query(
+        f"matches == {nuclease.spacer_length} and blockCount == 1"
+    )
+    pam = get_pam(result.iloc[0], ind_seqs, nuclease)
+    _, *pos = nt_search(pam, str(nuclease.pam))
+    return len(result) == 1 and len(pos) == 1 and pos[0] == 0
 
 
 def _on_target_in_ind(
-    ind: str, ind_seqs: dict[str, SeqRecord], spacers: BioDataFrame, ind_blat_cache_dir: Path | None = None
+    ind: str,
+    ind_seqs: dict[str, SeqRecord],
+    spacers: BioDataFrame,
+    ind_blat_cache_dir: Path | None = None,
+    nuclease: Nuclease = SpCas9,
 ):
-    return spacers[spacers.apply(lambda row: _on_target(ind, ind_seqs, row["spacer"], ind_blat_cache_dir), axis=1)]
+    return spacers[
+        spacers.apply(lambda row: _on_target(ind, ind_seqs, row["spacer"], ind_blat_cache_dir, nuclease), axis=1)
+    ]
 
 
 def _crispr_for_one_region(
@@ -351,11 +400,11 @@ def _crispr_for_one_region(
     if spacers.empty:
         return None
     if processing == "pre":
-        spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir)
+        spacers = _exclude_off_targets(spacers, ref, seqs, annotation, ref_blat_cache_dir, system.model)
         if spacers.empty:
             return None
         if ind_seqs is not None and ind is not None:
-            spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir)
+            spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir, system.model)
             if spacers.empty:
                 return None
     if blocks_dir is not None:
