@@ -320,6 +320,8 @@ def _on_target(
     result = _blat(ind, query, cache_dir=ind_blat_cache_dir).query(
         f"matches == {nuclease.spacer_length} and blockCount == 1"
     )
+    if len(result) == 0:
+        return False
     pam = get_pam(result.iloc[0], ind_seqs, nuclease)
     _, *pos = nt_search(pam, str(nuclease.pam))
     return len(result) == 1 and len(pos) == 1 and pos[0] == 0
