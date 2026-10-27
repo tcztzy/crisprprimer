@@ -1,0 +1,76 @@
+[project]
+name = "crisprprimer"
+version = "0.1.0"
+description = "Deterministic CRISPR primer and guide design for plant genomes"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Xiangchao Gan", email = "gan@njau.edu.cn" },
+    { name = "Ziya Tang", email = "tang@stu.njau.edu.cn" },
+]
+requires-python = ">=3.12"
+keywords = ["crispr", "bioinformatics", "primer", "genome", "rice"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "biopython>=1.88",
+    "fsspec>=2026.9.0",
+    "lxml>=5.4.0",
+    "pandas>=3.0.6",
+    "pyarrow>=26.0.0",
+    "pydantic>=2.13.5",
+    "typer>=0.27.2",
+]
+
+[project.scripts]
+crisprprimer = "crisprprimer.__main__:run"
+crisprprimer-docker = "crisprprimer.docker:main"
+
+[project.urls]
+Homepage = "https://github.com/tcztzy/crisprprimer"
+Repository = "https://github.com/tcztzy/crisprprimer"
+Issues = "https://github.com/tcztzy/crisprprimer/issues"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.3.0",
+    "pytest>=9.1.1",
+    "ruff>=0.16.5",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crisprprimer"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/crisprprimer", "tests", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "D", "SIM", "RUF"]
+ignore = ["D203", "D213", "D413"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/crisprprimer/__init__.py" = ["E501"]
+"src/crisprprimer/__main__.py" = ["E501"]
+"src/crisprprimer/_gff.py" = ["E501"]
+"tests/**" = ["S101", "S404", "S603", "D103"]
