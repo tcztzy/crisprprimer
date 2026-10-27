@@ -1,3 +1,5 @@
+"""Command-line entry point for crisprprimer."""
+
 from pathlib import Path
 from typing import Annotated
 
@@ -27,8 +29,13 @@ def main(
             help="The system of the sequence.",
             show_choices=True,
         ),
-    ] = Nucleases.SpCas9.value,
-):
+    ] = Nucleases.SpCas9,
+) -> None:
+    """Run the command-line workflow with the caller-selected inputs.
+
+    Raises:
+        ValueError: If the output has an unsupported suffix.
+    """
     match output.suffix:
         case "":
             output.mkdir(parents=True, exist_ok=True)
@@ -37,4 +44,10 @@ def main(
             raise ValueError(f"Suffix {output.suffix} is not supported!")
 
 
-app()
+def run() -> None:
+    """Invoke the crisprprimer command-line application."""
+    app()
+
+
+if __name__ == "__main__":
+    run()
