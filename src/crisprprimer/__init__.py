@@ -6,6 +6,7 @@ License: MIT
 
 import json
 import logging
+import os
 import re
 from collections.abc import Sequence
 from functools import partial
@@ -29,7 +30,7 @@ from ._compat import (
 )
 from ._gff import read_gff3
 from .id_converter import guess_id_system
-from .nuclease import Nuclease, Nucleases, SpCas9
+from .nuclease import AsCas12, Nuclease, Nucleases, SpCas9
 from .score import cfd_score, pair_score
 
 logger = logging.getLogger("crisprprimer")
@@ -239,6 +240,63 @@ def _blat(
     return result
 
 
+def _search_spacer(
+    ref: str,
+    seqs: dict[str, SeqRecord],
+    query: str,
+    cache_dir: Path | None,
+    nuclease: Nuclease,
+) -> pd.DataFrame:
+    # Round 8 rice uses exact Cas12a matches. Preserve BLAT for other
+    # searches, including Cas9 mismatch scoring and its existing cache.
+    if nuclease is not AsCas12 or os.environ.get("CRISPRPRIMER_RICE_EXACT") != "1":
+        return _blat(ref, query, cache_dir=cache_dir)
+
+    forward = query.upper()
+    if len(forward) != nuclease.spacer_length or set(forward) - set("ACGT"):
+        raise ValueError("Rice Cas12a exact search requires a full, unambiguous spacer")
+    reverse = reverse_complement(forward)
+    size = len(forward)
+    hits = []
+    for name, record in seqs.items():
+        if record.seq is None:
+            raise ValueError(f"Reference record {name} has no sequence")
+        sequence = record.seq.upper()
+        for strand, pattern in (("+", forward), ("-", reverse)):
+            start = sequence.find(pattern)
+            while start != -1:
+                end = start + size
+                # Match the PSL column contract, including 0-based half-open
+                # target coordinates. Do not reuse or overwrite BLAT caches.
+                hits.append(
+                    (
+                        size,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        strand,
+                        query,
+                        size,
+                        0,
+                        size,
+                        name,
+                        len(sequence),
+                        start,
+                        end,
+                        1,
+                        f"{size},",
+                        "0,",
+                        f"{start},",
+                    )
+                )
+                start = sequence.find(pattern, start + 1)
+    return pd.DataFrame(hits, columns=_BLAT_COLUMNS)
+
+
 def get_pam(row: pd.Series, seqs: dict[str, SeqRecord], nuclease: Nuclease = SpCas9) -> str:
     """Extract the PAM beside a native PSL alignment.
 
@@ -330,6 +388,105 @@ def get_protospacer(row: pd.Series, seqs: dict[str, SeqRecord]) -> str:
         return str(sequence[tStart - qStart : tEnd - qEnd + 20].reverse_complement()).upper()
 
 
+def _has_valid_pam(row: pd.Series, seqs: dict[str, SeqRecord], nuclease: Nuclease) -> bool:
+    pam = get_pam(row, seqs, nuclease)
+    if len(pam) != len(nuclease.pam) or set(pam) - set("ACGT"):
+        return False
+    _, *pos = nt_search(pam, str(nuclease.pam))
+    return len(pos) == 1 and pos[0] == 0
+
+
+def _cut_interval(row: pd.Series, nuclease: Nuclease) -> tuple[int, int]:
+    if nuclease.pam_side == "5prime":
+        if row["strand"] == "+":
+            pam_start = int(row["start"]) - nuclease.spacer_range[0]
+            return pam_start + min(nuclease.cut_sites), pam_start + max(nuclease.cut_sites)
+        pam_5prime = int(row["end"]) + nuclease.spacer_range[0]
+        return pam_5prime - max(nuclease.cut_sites), pam_5prime - min(nuclease.cut_sites)
+    if row["strand"] == "+":
+        pam_start = int(row["end"]) - nuclease.spacer_range[1]
+        return pam_start + min(nuclease.cut_sites), pam_start + max(nuclease.cut_sites)
+    pam_3prime = int(row["start"]) + nuclease.spacer_range[1]
+    return pam_3prime - max(nuclease.cut_sites), pam_3prime - min(nuclease.cut_sites)
+
+
+def _filter_cut_sites_in_cds(
+    spacers: BioDataFrame, cds: pd.DataFrame, nuclease: Nuclease
+) -> BioDataFrame:
+    def in_cds(row: pd.Series) -> bool:
+        cut_start, cut_end = _cut_interval(row, nuclease)
+        if cut_start == cut_end:
+            return bool(((cds["start"] <= cut_start) & (cds["end"] > cut_start)).any())
+        return bool(((cds["start"] <= cut_start) & (cds["end"] >= cut_end)).any())
+
+    return cast(BioDataFrame, spacers[spacers.apply(in_cds, axis=1)])
+
+
+def _write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp")
+    df.to_parquet(tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _remove_stale_outputs(blocks_dir: Path, region: str) -> None:
+    for kind in ("spacers", "pairs"):
+        for path in (blocks_dir / kind).glob(f"seqid=*/{region}.parquet"):
+            path.unlink(missing_ok=True)
+
+
+def _write_empty_outputs(
+    blocks_dir: Path | None,
+    seqid: str,
+    region: str,
+    system: Nucleases,
+    *,
+    write_spacers: bool = True,
+) -> None:
+    if blocks_dir is None:
+        return
+    if write_spacers:
+        _remove_stale_outputs(blocks_dir, region)
+        empty_spacers = pd.DataFrame(
+            {
+                "start": pd.Series(dtype="int64"),
+                "end": pd.Series(dtype="int64"),
+                "pam": pd.Series(dtype="str"),
+                "strand": pd.Series(dtype="str"),
+                "spacer": pd.Series(dtype="str"),
+                "nuclease": pd.Series(dtype="str"),
+                "seqid": pd.Series(dtype="str"),
+                "locus_id": pd.Series(dtype="str"),
+                "ID": pd.Series(dtype="str"),
+            }
+        )
+        _write_parquet_atomic(
+            empty_spacers, blocks_dir / "spacers" / f"seqid={seqid}" / f"{region}.parquet"
+        )
+    if system.name == "SpCas9":
+        empty_pairs = pd.DataFrame(
+            {
+                "start": pd.Series(dtype="int64"),
+                "end": pd.Series(dtype="int64"),
+                "spacer1": pd.Series(dtype="str"),
+                "spacer2": pd.Series(dtype="str"),
+                "spacer1_seq": pd.Series(dtype="str"),
+                "spacer2_seq": pd.Series(dtype="str"),
+                "spacer1_with_linker": pd.Series(dtype="str"),
+                "spacer2_with_linker": pd.Series(dtype="str"),
+                "window_size": pd.Series(dtype="int64"),
+                "seqid": pd.Series(dtype="str"),
+                "locus_id": pd.Series(dtype="str"),
+                "nuclease": pd.Series(dtype="str"),
+                "overlap_with_all_CDS": pd.Series(dtype="bool"),
+                "score": pd.Series(dtype="float64"),
+            }
+        )
+        _write_parquet_atomic(
+            empty_pairs, blocks_dir / "pairs" / f"seqid={seqid}" / f"{region}.parquet"
+        )
+
+
 def _off_target(
     ref: str,
     seqs: dict[str, SeqRecord],
@@ -338,23 +495,38 @@ def _off_target(
     query: str,
     blat_cache_dir: Path | None = None,
     nuclease: Nuclease = SpCas9,
+    target_locus: tuple[str, int, int, str] | None = None,
+    exempt_gene_families: bool = False,
 ):
-    for genes in GENE_FAMILIES.values():
-        if locus_id in genes:
-            genes_df = gff[gff["ID"].isin(list(genes))]
-            break
-    else:
+    family_genes_df: pd.DataFrame | None = None
+    if exempt_gene_families:
+        for genes in GENE_FAMILIES.values():
+            if locus_id in genes:
+                family_genes_df = gff[gff["ID"].isin(list(genes))]
+                break
+
+    conditions: list[str] = ["blockCount <= 2"]
+    if target_locus is not None:
+        t_seqid, t_start, t_end, t_strand = target_locus
+        conditions.append(
+            f"(tName != '{t_seqid}' or tStart != {t_start} or tEnd != {t_end} or strand != '{t_strand}')"
+        )
+    elif family_genes_df is None:
         genes_df = gff.query("ID == @locus_id").copy()
-    # query string not in all members of one gene family
-    qs = " and ".join(
-        [
+        conditions.extend(
             f"(tName != '{gene['seqid']}' or tStart >= {gene['end']} or tEnd <= {gene['start']})"
             for _, gene in genes_df.iterrows()
-        ]
-        + ["blockCount <= 2"]
-    )
-    blat_result = _blat(ref, query, cache_dir=blat_cache_dir)
-    candidates = blat_result.query(qs).copy()
+        )
+
+    if family_genes_df is not None:
+        conditions.extend(
+            f"(tName != '{gene['seqid']}' or tStart >= {gene['end']} or tEnd <= {gene['start']})"
+            for _, gene in family_genes_df.iterrows()
+        )
+
+    qs = " and ".join(conditions)
+    spacer_hits = _search_spacer(ref, seqs, query, blat_cache_dir, nuclease)
+    candidates = spacer_hits.query(qs).copy()
     if len(candidates) == 0:
         return False
     candidates["pam"] = candidates.apply(partial(get_pam, seqs=seqs, nuclease=nuclease), axis=1)
@@ -362,14 +534,21 @@ def _off_target(
     candidates = candidates[
         ~candidates["protospacer"].str.contains("N") & ~candidates["pam"].str.contains("N")
     ]
+    if candidates.empty:
+        return False
     if str(nuclease.pam) == "NGG":
         candidates["score"] = candidates.apply(
             lambda row: cfd_score(row["qName"], row["protospacer"], row["pam"][1:]),
             axis=1,
         )
         return (candidates["score"] > 0.2).any()
-    else:
-        return len(candidates.query(f"matches == {nuclease.spacer_length} and blockCount == 1")) > 1
+    exact_hits = candidates.query(f"matches == {nuclease.spacer_length} and blockCount == 1")
+    if exact_hits.empty:
+        return False
+    valid_hits = exact_hits[
+        exact_hits.apply(partial(_has_valid_pam, seqs=seqs, nuclease=nuclease), axis=1)
+    ]
+    return len(valid_hits.drop_duplicates(subset=["tName", "tStart", "tEnd", "strand"])) > 0
 
 
 def _exclude_off_targets(
@@ -379,6 +558,7 @@ def _exclude_off_targets(
     gff: BioDataFrame,
     blat_cache_dir: Path | None = None,
     nuclease: Nuclease = SpCas9,
+    exempt_gene_families: bool = False,
 ) -> BioDataFrame:
     return cast(
         BioDataFrame,
@@ -392,6 +572,13 @@ def _exclude_off_targets(
                     row["spacer"],
                     blat_cache_dir,
                     nuclease,
+                    target_locus=(
+                        row["seqid"],
+                        int(row["start"]),
+                        int(row["end"]),
+                        row["strand"],
+                    ),
+                    exempt_gene_families=exempt_gene_families,
                 ),
                 axis=1,
             )
@@ -406,14 +593,15 @@ def _on_target(
     ind_blat_cache_dir: Path | None = None,
     nuclease: Nuclease = SpCas9,
 ):
-    result = _blat(ind, query, cache_dir=ind_blat_cache_dir).query(
+    result = _search_spacer(ind, ind_seqs, query, ind_blat_cache_dir, nuclease).query(
         f"matches == {nuclease.spacer_length} and blockCount == 1"
     )
-    if len(result) == 0:
+    if result.empty:
         return False
-    pam = get_pam(result.iloc[0], ind_seqs, nuclease)
-    _, *pos = nt_search(pam, str(nuclease.pam))
-    return len(result) == 1 and len(pos) == 1 and pos[0] == 0
+    valid_hits = result[
+        result.apply(partial(_has_valid_pam, seqs=ind_seqs, nuclease=nuclease), axis=1)
+    ]
+    return len(valid_hits.drop_duplicates(subset=["tName", "tStart", "tEnd", "strand"])) == 1
 
 
 def _on_target_in_ind(
@@ -450,7 +638,10 @@ def _crispr_for_one_region(
     ref_blat_cache_dir: Path | None = None,
     ind_blat_cache_dir: Path | None = None,
     processing: Literal["pre", "post"] = "pre",
+    exempt_gene_families: bool = False,
 ):
+    if system != Nucleases.SpCas9 and processing == "post":
+        raise ValueError("processing='post' is only supported for SpCas9 paired design")
     parsed = _parse_region(region)
     if parsed is not None:
         seqid, start, end = parsed
@@ -468,6 +659,11 @@ def _crispr_for_one_region(
         cds = annotation.query("type == 'CDS' and ID.str.startswith(@region)")
     if len(cds) == 0:
         logger.warning(f"Your input id {region} could not find any CDS.")
+        if blocks_dir is not None:
+            if parsed is not None:
+                _write_empty_outputs(blocks_dir, parsed[0], region, system)
+            else:
+                _remove_stale_outputs(blocks_dir, region)
         return
     seqid = cast(str, cds["seqid"].iloc[0])
     extra_bases = get_extra_bases(system.model)
@@ -479,6 +675,7 @@ def _crispr_for_one_region(
         raise ValueError(f"Reference record {seqid} has no sequence")
     spacers = system.model.find_spacers_on(sequence[start:end].upper())
     if spacers.empty:
+        _write_empty_outputs(blocks_dir, seqid, region, system)
         return
     spacers["nuclease"] = system.name
     spacers["seqid"] = seqid
@@ -494,33 +691,51 @@ def _crispr_for_one_region(
         + spacers["strand"]
         + "strand)"
     )
+    if system.name != "SpCas9":
+        spacers = _filter_cut_sites_in_cds(spacers, cds, system.model)
+        if spacers.empty:
+            _write_empty_outputs(blocks_dir, seqid, region, system)
+            return
     spacers = _exclude_gc(spacers)
     if spacers.empty:
+        _write_empty_outputs(blocks_dir, seqid, region, system)
         return
     spacers = _exclude_polyT(spacers)
     if spacers.empty:
+        _write_empty_outputs(blocks_dir, seqid, region, system)
         return
     spacers = _exclude_restriction_enzymes(spacers, restriction_enzymes, flanking, strand)
     if spacers.empty:
+        _write_empty_outputs(blocks_dir, seqid, region, system)
         return
     if processing == "pre":
         spacers = _exclude_off_targets(
-            spacers, ref, seqs, annotation, ref_blat_cache_dir, system.model
+            spacers,
+            ref,
+            seqs,
+            annotation,
+            ref_blat_cache_dir,
+            system.model,
+            exempt_gene_families=exempt_gene_families,
         )
         if spacers.empty:
+            _write_empty_outputs(blocks_dir, seqid, region, system)
             return
         if ind_seqs is not None and ind is not None:
             spacers = _on_target_in_ind(ind, ind_seqs, spacers, ind_blat_cache_dir, system.model)
             if spacers.empty:
+                _write_empty_outputs(blocks_dir, seqid, region, system)
                 return
     if blocks_dir is not None:
-        d = blocks_dir / "spacers" / f"seqid={seqid}"
-        d.mkdir(parents=True, exist_ok=True)
-        spacers.to_parquet(d / f"{region}.parquet")
+        _remove_stale_outputs(blocks_dir, region)
+        _write_parquet_atomic(
+            spacers, blocks_dir / "spacers" / f"seqid={seqid}" / f"{region}.parquet"
+        )
     if system.name != "SpCas9":
         return
     pairs = get_pairs(spacers, window_size, system.model)
     if pairs.empty:
+        _write_empty_outputs(blocks_dir, seqid, region, system, write_spacers=False)
         return
     pairs["locus_id"] = region
     pairs["nuclease"] = system.name
@@ -541,6 +756,7 @@ def _crispr_for_one_region(
                 cast(str, row["locus_id"]),
                 cast(str, row["spacer1_seq"]),
                 ref_blat_cache_dir,
+                exempt_gene_families=exempt_gene_families,
             ) and not _off_target(
                 ref,
                 seqs,
@@ -548,6 +764,7 @@ def _crispr_for_one_region(
                 cast(str, row["locus_id"]),
                 cast(str, row["spacer2_seq"]),
                 ref_blat_cache_dir,
+                exempt_gene_families=exempt_gene_families,
             ):
                 if ind_seqs is not None and ind is not None:
                     if _on_target(
@@ -561,11 +778,10 @@ def _crispr_for_one_region(
                     pairs = pairs.iloc[[i]]
                     break
         else:
+            _write_empty_outputs(blocks_dir, seqid, region, system, write_spacers=False)
             return
     if blocks_dir is not None:
-        d = blocks_dir / "pairs" / f"seqid={seqid}"
-        d.mkdir(parents=True, exist_ok=True)
-        pairs.to_parquet(d / f"{region}.parquet")
+        _write_parquet_atomic(pairs, blocks_dir / "pairs" / f"seqid={seqid}" / f"{region}.parquet")
 
 
 def crisprprimer(
@@ -599,6 +815,7 @@ def crisprprimer(
     ref_blat_cache_dir: Path | None = None,
     ind_blat_cache_dir: Path | None = None,
     processing: Literal["pre", "post"] = "pre",
+    exempt_gene_families: bool = False,
 ):
     """Design CRISPR primers.
 
@@ -631,7 +848,9 @@ def crisprprimer(
     ind_blat_cache_dir : Path | None, optional
         The directory to store the BLAT results for cultivar. If None, the results will not be stored.
     processing : Literal["pre", "post"], optional
-        Whether to process the spacers before or after pairing, post-processing would be much faster but would not filter out all off-targets. Default: "pre".
+        Whether to process the spacers before or after pairing, post-processing would be much faster but would not filter out all off-targets. Only supported for SpCas9. Default: "pre".
+    exempt_gene_families : bool, optional
+        If True, ignore off-target hits within other members of the same configured gene family (e.g. EL5). Default: False (strict genome-wide uniqueness).
 
     Notes
     -----
@@ -655,6 +874,8 @@ def crisprprimer(
     AAABNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN NNNNNNNNNNNNNNNNNNVTTT
     ```
     """
+    if system != Nucleases.SpCas9 and processing == "post":
+        raise ValueError("processing='post' is only supported for SpCas9 paired design")
     seqs: dict[str, SeqRecord] = read_fasta(ref)
 
     # build a map from transcript id to locus id
@@ -682,4 +903,5 @@ def crisprprimer(
             ref_blat_cache_dir,
             ind_blat_cache_dir,
             processing=processing,
+            exempt_gene_families=exempt_gene_families,
         )

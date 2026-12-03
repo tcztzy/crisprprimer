@@ -14,8 +14,15 @@ uv tool install crisprprimer
 pip install crisprprimer
 ```
 
-The design workflow invokes native `blat` from `PATH` (or the executable named by
-`CRISPRPRIMER_BLAT`). BLAT is not bundled.
+The default design workflow invokes native `blat` from `PATH` (or the executable
+named by `CRISPRPRIMER_BLAT`). BLAT is not bundled. For the rice AsCas12a workflow,
+set `CRISPRPRIMER_RICE_EXACT=1` to use exact spacer matching instead. SpCas9
+continues to use BLAT.
+
+AsCas12a requires `processing="pre"`; `processing="post"` is reserved for paired
+SpCas9 designs. The Python API does not exempt other members of the target gene
+family by default; pass `exempt_gene_families=True` only to retain the previous
+behavior.
 
 ## CLI
 
