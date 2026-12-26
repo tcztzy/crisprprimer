@@ -3,7 +3,7 @@ name = "crisprprimer"
 version = "0.1.0"
 description = "Deterministic CRISPR primer and guide design for plant genomes"
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 authors = [
     { name = "Xiangchao Gan", email = "gan@njau.edu.cn" },
@@ -14,7 +14,6 @@ keywords = ["crispr", "bioinformatics", "primer", "genome", "rice"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

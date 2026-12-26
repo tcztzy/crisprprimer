@@ -78,6 +78,8 @@ uv build
 
 ## License and provenance
 
-MIT. The implementation and bundled score tables were originally distributed by
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), a source-available license.
+Previously released versions and third-party materials retain their existing license terms.
+The implementation and bundled score tables were originally distributed by
 GEEPilot/BioV; authors and provenance are retained in the source headers and
 package metadata.

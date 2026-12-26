@@ -1,7 +1,7 @@
 """Deterministic CRISPR primer and guide design.
 
 Authors: Xiangchao Gan <gan@njau.edu.cn> & Ziya Tang <tang@stu.njau.edu.cn>
-License: MIT
+License: MITNC-1.0 (SPDX: LicenseRef-MITNC-1.0)
 """
 
 import json
